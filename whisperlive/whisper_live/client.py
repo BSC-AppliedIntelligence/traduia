@@ -11,6 +11,7 @@ import websocket
 import uuid
 import time
 import av
+from typing import Callable, Literal, Optional
 import whisper_live.utils as utils
 
 
@@ -20,6 +21,7 @@ class Client:
     """
     INSTANCES = {}
     END_OF_AUDIO = "END_OF_AUDIO"
+    NORMAL_CLOSURE = 1000
 
     def __init__(
         self,
@@ -43,6 +45,15 @@ class Client:
         translation_srt_file_path="output_translated.srt",
         enable_timestamps=False,
         display_segments=4,
+        hotwords=None,
+        enable_diarization=False,
+        max_speakers=10,
+        known_speakers=None,
+        word_timestamps=False,
+        max_retries=0,
+        retry_delay=5,
+        initial_prompt=None,
+        vad_parameters=None,
     ):
         """
         Initializes a Client instance for audio recording and streaming to a server.
@@ -69,6 +80,16 @@ class Client:
             target_language (str, optional): Target language for translation. Defaults to 'fr'.
             translation_callback (callable, optional): A callback function to handle translation results. Default is None.
             translation_srt_file_path (str, optional): The file path to save the translated output SRT file. Default is "output_translated.srt".
+            display_segments (int, optional): Number of recent transcript segments to display, and the maximum lines printed. Defaults to 4.
+            initial_prompt (str, optional): Optional text to provide context to the model (e.g. domain vocabulary or names). Default is None.
+            vad_parameters (dict, optional): Optional voice-activity-detection parameters passed to the server backend. Default is None.
+            known_speakers (list, optional): Reference clips to enroll in the server's diarizer at connection
+                time, as dicts of ``{"name": str, "audio_base64": str}`` where the audio is base64-encoded WAV
+                bytes. Default is None.
+            max_retries (int, optional): Number of reconnect attempts after an unexpected close. A close this
+                client asked for, a normal close after the server sent DISCONNECT, and a server error are not
+                retried. Default is 0.
+            retry_delay (int, optional): Seconds to wait before each reconnect attempt. Default is 5.
         """
         self.recording = False
         self.task = "transcribe"
@@ -97,25 +118,32 @@ class Client:
         self.translation_callback = translation_callback
         self.translation_srt_file_path = translation_srt_file_path
         self.last_translated_segment = None
+
+        self.initial_prompt = initial_prompt
+        self.vad_parameters = vad_parameters
+
         if translate:
             self.task = "translate"
         self.enable_timestamps = enable_timestamps
         self.display_segments = display_segments
-
+        self.hotwords = hotwords
+        self.enable_diarization = enable_diarization
+        self.max_speakers = max_speakers
+        self.known_speakers = known_speakers or []
+        self.word_timestamps = word_timestamps
+        self.max_retries = max_retries
+        self.retry_delay = retry_delay
+        self._retry_count = 0
+        self._client_initiated_close = False
+        self._server_disconnect = False
         self.audio_bytes = None
 
         if host is not None and port is not None:
+            self.host = host
+            self.port = port
             socket_protocol = 'wss' if self.use_wss else "ws"
-            socket_url = f"{socket_protocol}://{host}:{port}"
-            self.client_socket = websocket.WebSocketApp(
-                socket_url,
-                on_open=lambda ws: self.on_open(ws),
-                on_message=lambda ws, message: self.on_message(ws, message),
-                on_error=lambda ws, error: self.on_error(ws, error),
-                on_close=lambda ws, close_status_code, close_msg: self.on_close(
-                    ws, close_status_code, close_msg
-                ),
-            )
+            self.socket_url = f"{socket_protocol}://{host}:{port}"
+            self._create_websocket()
         else:
             print("[ERROR]: No host or port specified.")
             return
@@ -130,6 +158,19 @@ class Client:
         self.transcript = []
         self.translated_transcript = []
         print("[INFO]: * recording")
+
+    def _create_websocket(self):
+        """Creates a new WebSocketApp instance."""
+        self._server_disconnect = False
+        self.client_socket = websocket.WebSocketApp(
+            self.socket_url,
+            on_open=lambda ws: self.on_open(ws),
+            on_message=lambda ws, message: self.on_message(ws, message),
+            on_error=lambda ws, error: self.on_error(ws, error),
+            on_close=lambda ws, close_status_code, close_msg: self.on_close(
+                ws, close_status_code, close_msg
+            ),
+        )
 
     def handle_status_messages(self, message_data):
         """Handles server status messages."""
@@ -160,6 +201,9 @@ class Client:
                             self.transcript.append(seg)
         # update last received segment and last valid response time
         if not translated:
+            # no trailing partial means the old one was completed or dropped
+            if segments[-1].get("completed", False):
+                self.last_segment = None
             if self.last_received_segment is None or self.last_received_segment != segments[-1]["text"]:
                 self.last_response_received = time.time()
                 self.last_received_segment = segments[-1]["text"]
@@ -194,25 +238,27 @@ class Client:
                         "text": self.last_segment["text"]
                     })
                 utils.clear_screen()
-                utils.print_transcript(original_text_with_timestamps, timestamps=True)
+                utils.print_transcript(original_text_with_timestamps, timestamps=True, max_lines=self.display_segments)
 
                 if self.enable_translation:
                     print(f"\n\nTRANSLATION to {self.target_language}:")
                     utils.print_transcript([
                         {"start": seg["start"], "end": seg["end"], "text": seg["text"]}
                         for seg in self.translated_transcript[-self.display_segments:]
-                    ], timestamps=True)
+                    ], timestamps=True, max_lines=self.display_segments)
 
             else:
                 original_text = [seg["text"] for seg in self.transcript[-self.display_segments:]]
                 if self.last_segment is not None and self.last_segment["text"] not in original_text:
                     original_text.append(self.last_segment["text"])
                 utils.clear_screen()
-                utils.print_transcript(original_text)
+                utils.print_transcript(original_text, max_lines=self.display_segments)
 
                 if self.enable_translation:
                     print(f"\n\nTRANSLATION to {self.target_language}:")
-                    utils.print_transcript([seg["text"] for seg in self.translated_transcript[-self.display_segments:]], translated=True)
+                    utils.print_transcript(
+                        [seg["text"] for seg in self.translated_transcript[-self.display_segments:]],
+                        translated=True, max_lines=self.display_segments)
 
 
     def on_message(self, ws, message):
@@ -241,12 +287,22 @@ class Client:
         if "message" in message.keys() and message["message"] == "DISCONNECT":
             print("[INFO]: Server disconnected due to overtime.")
             self.recording = False
+            self._server_disconnect = True
 
         if "message" in message.keys() and message["message"] == "SERVER_READY":
             self.last_response_received = time.time()
             self.recording = True
             self.server_backend = message["backend"]
             print(f"[INFO]: Server Running with backend {self.server_backend}")
+            return
+
+        if "message" in message.keys() and message["message"] == "TRANSCRIPT_RESET":
+            self.transcript = []
+            self.translated_transcript = []
+            self.last_segment = None
+            self.last_received_segment = None
+            self.last_translated_segment = None
+            print("[INFO]: Transcript reset")
             return
 
         if "language" in message.keys():
@@ -268,10 +324,40 @@ class Client:
         self.server_error = True
         self.error_message = error
 
+    def _should_reconnect(self, close_status_code):
+        """Decide whether an ``on_close`` should be followed by a reconnect.
+
+        Only unexpected closes are retried. A close this client asked for, a
+        normal close after the server said ``DISCONNECT``, and a close following
+        a server error are all treated as final.
+
+        Args:
+            close_status_code (int or None): The websocket close code.
+
+        Returns:
+            bool: True if a reconnect attempt should be made.
+        """
+        if self.max_retries <= 0 or self._retry_count >= self.max_retries:
+            return False
+        if self.server_error or self._client_initiated_close:
+            return False
+        if self._server_disconnect and close_status_code == self.NORMAL_CLOSURE:
+            return False
+        return True
+
     def on_close(self, ws, close_status_code, close_msg):
         print(f"[INFO]: Websocket connection closed: {close_status_code}: {close_msg}")
         self.recording = False
         self.waiting = False
+
+        if self._should_reconnect(close_status_code):
+            self._retry_count += 1
+            print(f"[INFO]: Reconnecting ({self._retry_count}/{self.max_retries}) in {self.retry_delay}s...")
+            time.sleep(self.retry_delay)
+            self._create_websocket()
+            self.ws_thread = threading.Thread(target=self.client_socket.run_forever)
+            self.ws_thread.daemon = True
+            self.ws_thread.start()
 
     def on_open(self, ws):
         """
@@ -299,9 +385,32 @@ class Client:
                     "same_output_threshold": self.same_output_threshold,
                     "enable_translation": self.enable_translation,
                     "target_language": self.target_language,
+                    "hotwords": self.hotwords,
+                    "enable_diarization": self.enable_diarization,
+                    "max_speakers": self.max_speakers,
+                    "known_speakers": self.known_speakers,
+                    "word_timestamps": self.word_timestamps,
+                    "initial_prompt": self.initial_prompt,
+                    "vad_parameters": self.vad_parameters,
                 }
             )
         )
+
+    def reset_transcript(self):
+        """
+        Ask the server to start a fresh transcript on the current connection.
+
+        Audio is always sent as binary frames, so the request goes as a text
+        control frame. The local transcript is cleared when the server
+        acknowledges with ``TRANSCRIPT_RESET``.
+
+        Returns:
+            bool: True when the request was sent.
+        """
+        if not self.recording:
+            return False
+        self.client_socket.send(json.dumps({"reset_transcript": True}))
+        return True
 
     def send_packet_to_server(self, message):
         """
@@ -310,11 +419,13 @@ class Client:
         Args:
             message (bytes): The audio data packet in bytes to be sent to the server.
 
+        Raises:
+            Exception: If the WebSocket fails to send the packet.
+
         """
-        try:
-            self.client_socket.send(message, websocket.ABNF.OPCODE_BINARY)
-        except Exception as e:
-            print(e)
+        if message == Client.END_OF_AUDIO.encode("utf-8"):
+            self._client_initiated_close = True
+        self.client_socket.send(message, websocket.ABNF.OPCODE_BINARY)
 
     def close_websocket(self):
         """
@@ -324,6 +435,7 @@ class Client:
         closing the connection, it joins the WebSocket thread to ensure proper termination.
 
         """
+        self._client_initiated_close = True
         try:
             self.client_socket.close()
         except Exception as e:
@@ -395,17 +507,7 @@ class TranscriptionTeeClient:
         self.mute_audio_playback = mute_audio_playback
         self.frames = b""
         self.p = pyaudio.PyAudio()
-        try:
-            self.stream = self.p.open(
-                format=self.format,
-                channels=self.channels,
-                rate=self.rate,
-                input=True,
-                frames_per_buffer=self.chunk,
-            )
-        except OSError as error:
-            print(f"[WARN]: Unable to access microphone. {error}")
-            self.stream = None
+        self.stream = None
 
     def __call__(self, audio=None, rtsp_url=None, hls_url=None, save_file=None):
         """
@@ -435,7 +537,10 @@ class TranscriptionTeeClient:
             self.process_hls_stream(hls_url, save_file)
         elif audio is not None:
             resampled_file = utils.resample(audio)
-            self.play_file(resampled_file)
+            try:
+                self.play_file(resampled_file)
+            finally:
+                os.remove(resampled_file)
         elif rtsp_url is not None:
             self.process_rtsp_stream(rtsp_url)
         else:
@@ -450,6 +555,11 @@ class TranscriptionTeeClient:
         """Writes out .srt files for all clients."""
         for client in self.clients:
             client.write_srt_file(client.srt_file_path)
+
+    def reset_transcripts(self):
+        """Ask every client to start a fresh transcript on its current connection."""
+        for client in self.clients:
+            client.reset_transcript()
 
     def multicast_packet(self, packet, unconditional=False):
         """
@@ -654,16 +764,20 @@ class TranscriptionTeeClient:
         The recording process can be interrupted by sending a KeyboardInterrupt (e.g., pressing Ctrl+C). After recording,
         the method combines all the saved audio chunks into the specified `out_file`.
         """
+        self.stream, microphone_rate = self.open_microphone()
+        # one resampler for the whole recording, so chunk boundaries don't click
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=self.rate)
         n_audio_file = 0
         if self.save_output_recording:
             if os.path.exists("chunks"):
                 shutil.rmtree("chunks")
             os.makedirs("chunks")
         try:
-            for _ in range(0, int(self.rate / self.chunk * self.record_seconds)):
+            for _ in range(0, int(microphone_rate / self.chunk * self.record_seconds)):
                 if not any(client.recording for client in self.clients):
                     break
                 data = self.stream.read(self.chunk, exception_on_overflow=False)
+                data = self.resample_microphone_chunk(resampler, data, microphone_rate)
                 self.frames += data
 
                 audio_array = self.bytes_to_float_array(data)
@@ -676,10 +790,29 @@ class TranscriptionTeeClient:
                         self.save_chunk(n_audio_file)
                         n_audio_file += 1
                     self.frames = b""
+            self.stream.close()
             self.write_all_clients_srt()
 
         except KeyboardInterrupt:
             self.finalize_recording(n_audio_file)
+
+    def open_microphone(self):
+        stream_options = dict(format=self.format, channels=self.channels, input=True, frames_per_buffer=self.chunk)
+        try:
+            return self.p.open(rate=self.rate, **stream_options), self.rate
+        except OSError as error:
+            if error.errno != pyaudio.paInvalidSampleRate:
+                raise
+        device_rate = int(self.p.get_default_input_device_info()["defaultSampleRate"])
+        print(f"[WARN]: Microphone does not support {self.rate} Hz, recording at {device_rate} Hz and resampling.")
+        return self.p.open(rate=device_rate, **stream_options), device_rate
+
+    @staticmethod
+    def resample_microphone_chunk(resampler, data, microphone_rate):
+        samples = np.frombuffer(data, dtype=np.int16).reshape(1, -1)
+        frame = av.AudioFrame.from_ndarray(samples, format="s16", layout="mono")
+        frame.sample_rate = microphone_rate
+        return b"".join(resampled.to_ndarray().tobytes() for resampled in resampler.resample(frame))
 
     def write_audio_frames_to_file(self, frames, file_name):
         """
@@ -784,6 +917,7 @@ class TranscriptionClient(TranscriptionTeeClient):
         target_language (str, optional): Target language for translation. Defaults to 'fr'.
         translation_callback (callable, optional): A callback function to handle translation results. Default is None.
         translation_srt_file_path (str, optional): The file path to save the translated output SRT file. Default is "output_translated.srt".
+        display_segments (int, optional): Number of recent transcript segments to display, and the maximum lines printed. Defaults to 4.
 
     Attributes:
         client (Client): An instance of the underlying Client class responsible for handling the WebSocket connection.
@@ -792,7 +926,7 @@ class TranscriptionClient(TranscriptionTeeClient):
         To create a TranscriptionClient and start transcription on microphone audio:
         ```python
         transcription_client = TranscriptionClient(host="localhost", port=9090)
-        transcription_client()
+        transcript = transcription_client()
         ```
     """
     def __init__(
@@ -820,7 +954,14 @@ class TranscriptionClient(TranscriptionTeeClient):
         translation_srt_file_path="./output_translated.srt",
         enable_timestamps=False,
         display_segments=4,
+        hotwords=None,
+        enable_diarization=False,
+        max_speakers=10,
+        word_timestamps=False,
+        initial_prompt=None,
+        vad_parameters=None,
     ):
+
         self.client = Client(
             host,
             port,
@@ -842,6 +983,12 @@ class TranscriptionClient(TranscriptionTeeClient):
             translation_srt_file_path=translation_srt_file_path,
             enable_timestamps=enable_timestamps,
             display_segments=display_segments,
+            hotwords=hotwords,
+            enable_diarization=enable_diarization,
+            max_speakers=max_speakers,
+            word_timestamps=word_timestamps,
+            initial_prompt=initial_prompt,
+            vad_parameters=vad_parameters,
         )
 
         if save_output_recording and not output_recording_filename.endswith(".wav"):
@@ -857,3 +1004,237 @@ class TranscriptionClient(TranscriptionTeeClient):
             output_recording_filename=output_recording_filename,
             mute_audio_playback=mute_audio_playback
         )
+
+    def __call__(self, audio=None, rtsp_url=None, hls_url=None, save_file=None):
+        """Run transcription and return the completed transcript as text."""
+        super().__call__(audio=audio, rtsp_url=rtsp_url, hls_url=hls_url, save_file=save_file)
+        return " ".join(segment["text"].strip() for segment in self.client.transcript)
+
+
+PcmFormat = Literal["float32", "int16"]
+
+
+class _HookedClient(Client):
+    """Client subclass that exposes lifecycle callbacks not available on the base class."""
+
+    def __init__(self, *args, on_session_started=None, on_error_hook=None, on_close_hook=None, **kwargs):
+        self._on_session_started = on_session_started
+        self._on_error_hook = on_error_hook
+        self._on_close_hook = on_close_hook
+        super().__init__(*args, **kwargs)
+
+    def on_message(self, ws, message):
+        was_recording = self.recording
+        super().on_message(ws, message)
+        if not was_recording and self.recording and self._on_session_started:
+            self._on_session_started()
+
+    def on_error(self, ws, error):
+        # websocket-client surfaces the server's CLOSE control frame (opcode 8)
+        # through on_error during shutdown; a normal close is not an error.
+        if getattr(error, "opcode", None) == 8:
+            return
+        if self._on_error_hook:
+            self._on_error_hook(error)
+        super().on_error(ws, error)
+
+    def on_close(self, ws, close_status_code, close_msg):
+        if self._on_close_hook:
+            self._on_close_hook()
+        super().on_close(ws, close_status_code, close_msg)
+
+
+class StreamingTranscriptionClient:
+    """Feed raw PCM audio in chunks; receive partial and committed transcripts via callbacks.
+
+    Args:
+        host: WhisperLive server hostname.
+        port: WhisperLive server port.
+        lang: Language code (e.g. ``"en"``). ``None`` enables auto-detection.
+        model: Whisper model size (``"tiny"``, ``"base"``, ``"small"``, ``"medium"``, ``"large"``).
+        use_vad: Enable server-side voice activity detection.
+        use_wss: Use ``wss://`` instead of ``ws://``.
+        send_last_n_segments: How many recent segments the server echoes per update.
+        no_speech_thresh: Segments with no-speech probability above this are discarded.
+        clip_audio: Drop audio with no valid segments.
+        same_output_threshold: Repeated identical outputs before a segment is committed.
+        enable_translation: Enable post-transcription translation.
+        target_language: Target language for translation (e.g. ``"fr"``).
+        ready_timeout: Seconds to wait for ``SERVER_READY`` before raising ``TimeoutError``.
+        on_session_started: Called once when the server is ready to receive audio.
+        on_partial_transcript: Called on each in-progress segment update with ``(text, segments)``.
+        on_committed_transcript: Called for each finalized segment with ``(text, segments)``.
+        on_translation: Called for each translated segment with ``(text, segments)``.
+        on_error: Called on WebSocket errors with the exception.
+        on_close: Called when the connection closes.
+
+    Example::
+
+        client = StreamingTranscriptionClient(
+            "localhost", 9090,
+            lang="en",
+            on_partial_transcript=lambda text, _: print(f"… {text}", end="\\r"),
+            on_committed_transcript=lambda text, _: print(f"✓ {text}"),
+        )
+        with client:
+            for chunk in my_audio_source:
+                client.send(chunk, pcm_format="int16")
+    """
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        lang: Optional[str] = None,
+        model: str = "small",
+        use_vad: bool = True,
+        use_wss: bool = False,
+        send_last_n_segments: int = 10,
+        no_speech_thresh: float = 0.45,
+        clip_audio: bool = False,
+        same_output_threshold: int = 10,
+        enable_translation: bool = False,
+        target_language: str = "fr",
+        ready_timeout: float = 30.0,
+        on_session_started: Optional[Callable[[], None]] = None,
+        on_partial_transcript: Optional[Callable[[str, list], None]] = None,
+        on_committed_transcript: Optional[Callable[[str, list], None]] = None,
+        on_translation: Optional[Callable[[str, list], None]] = None,
+        on_error: Optional[Callable[[Exception], None]] = None,
+        on_close: Optional[Callable[[], None]] = None,
+    ):
+        self._on_partial_transcript = on_partial_transcript
+        self._on_committed_transcript = on_committed_transcript
+        self._ready_timeout = ready_timeout
+        self._closed = False
+        self._transcript = []
+        self._committed_keys = set()
+
+        self._client = _HookedClient(
+            host=host,
+            port=port,
+            lang=lang,
+            model=model,
+            use_vad=use_vad,
+            use_wss=use_wss,
+            log_transcription=False,
+            send_last_n_segments=send_last_n_segments,
+            no_speech_thresh=no_speech_thresh,
+            clip_audio=clip_audio,
+            same_output_threshold=same_output_threshold,
+            enable_translation=enable_translation,
+            target_language=target_language,
+            transcription_callback=self._dispatch_transcript,
+            translation_callback=on_translation,
+            on_session_started=on_session_started,
+            on_error_hook=on_error,
+            on_close_hook=on_close,
+        )
+
+    def _dispatch_transcript(self, text: str, segments: list) -> None:
+        for seg in segments:
+            if not seg.get("completed", False):
+                continue
+            key = (seg.get("start"), seg.get("end"), seg.get("text"))
+            if key in self._committed_keys:
+                continue
+            self._committed_keys.add(key)
+            self._transcript.append(seg)
+            if self._on_committed_transcript:
+                self._on_committed_transcript(seg["text"].strip(), [seg])
+
+        last = segments[-1] if segments else None
+        if last and not last.get("completed", False) and self._on_partial_transcript:
+            self._on_partial_transcript(last["text"].strip(), [last])
+
+    def connect(self) -> "StreamingTranscriptionClient":
+        """Block until the server is ready. Returns self for use as a context manager."""
+        deadline = time.time() + self._ready_timeout
+        while not self._client.recording:
+            if self._client.server_error:
+                raise RuntimeError(getattr(self._client, "error_message", "Server reported an error."))
+            if self._client.waiting:
+                raise RuntimeError("Server is full.")
+            if time.time() > deadline:
+                raise TimeoutError("Timed out waiting for server ready.")
+            time.sleep(0.05)
+        return self
+
+    def send(self, audio_bytes: bytes, pcm_format: PcmFormat = "int16") -> None:
+        """Send one PCM chunk. Any chunk size is fine; must be mono 16 kHz.
+
+        Args:
+            audio_bytes: Raw PCM payload.
+            pcm_format: ``"int16"`` is normalized to float32; ``"float32"`` passes through.
+        """
+        if self._closed:
+            raise RuntimeError("Client is already closed.")
+        if not audio_bytes:
+            return
+        if pcm_format == "float32":
+            payload = audio_bytes
+        elif pcm_format == "int16":
+            samples = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            payload = samples.tobytes()
+        else:
+            raise ValueError(f"Unsupported pcm_format: {pcm_format!r}")
+        self._client.send_packet_to_server(payload)
+
+    def send_array(self, samples: np.ndarray) -> None:
+        """Send a numpy array (any numeric dtype, mono, 16 kHz).
+
+        Args:
+            samples: 1-D numpy array of audio samples.
+        """
+        if samples.ndim != 1:
+            raise ValueError("Expected mono (1-D) array.")
+        if np.issubdtype(samples.dtype, np.integer):
+            info = np.iinfo(samples.dtype)
+            samples = np.divide(
+                samples.astype(np.float32), max(abs(info.min), info.max), dtype=np.float32
+            )
+        elif samples.dtype != np.float32:
+            samples = samples.astype(np.float32)
+        self._client.send_packet_to_server(samples.tobytes())
+
+    @property
+    def transcript(self) -> list:
+        """All committed segments received so far."""
+        return self._transcript
+
+    @property
+    def last_partial(self) -> Optional[dict]:
+        """The most recent in-progress segment, or ``None`` if none pending."""
+        return self._client.last_segment
+
+    # Alias for ``last_partial``; kept for readability at call sites.
+    last_segment = last_partial
+
+    def close(self, timeout: float = 15.0) -> None:
+        """Signal end-of-stream, wait for the server to finish, then close.
+
+        After ``END_OF_AUDIO`` the server transcribes any buffered audio, sends
+        the final committed segment, and closes the connection. Waiting for that
+        server-initiated close keeps the last segment from being dropped.
+
+        Args:
+            timeout: Maximum seconds to wait for the server to close before
+                forcing the connection shut.
+        """
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._client.send_packet_to_server(Client.END_OF_AUDIO.encode("utf-8"))
+            deadline = time.time() + timeout
+            while self._client.recording and time.time() < deadline:
+                time.sleep(0.05)
+        finally:
+            self._client.close_websocket()
+
+    def __enter__(self) -> "StreamingTranscriptionClient":
+        return self.connect()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()

@@ -3,7 +3,10 @@ import time
 import unittest
 from unittest.mock import patch, MagicMock, PropertyMock
 
-from whisper_live.client import Client, TranscriptionTeeClient
+import numpy as np
+import pyaudio
+
+from whisper_live.client import Client, TranscriptionClient, TranscriptionTeeClient
 
 
 class TestClientStatusMessages(unittest.TestCase):
@@ -182,6 +185,25 @@ class TestClientTranscriptionCallback(unittest.TestCase):
         self.client.on_message(MagicMock(), msg)
 
 
+class TestTranscriptionClientResult(unittest.TestCase):
+    @patch.object(TranscriptionTeeClient, "__call__")
+    def test_call_returns_completed_transcript(self, mock_call):
+        client = object.__new__(TranscriptionClient)
+        client.client = MagicMock(
+            transcript=[
+                {"text": " Hello "},
+                {"text": "world"},
+            ]
+        )
+
+        result = client(audio="sample.wav")
+
+        self.assertEqual(result, "Hello world")
+        mock_call.assert_called_once_with(
+            audio="sample.wav", rtsp_url=None, hls_url=None, save_file=None
+        )
+
+
 class TestClientSrtWriting(unittest.TestCase):
     """Tests for Client.write_srt_file() edge cases."""
 
@@ -218,6 +240,16 @@ class TestClientSrtWriting(unittest.TestCase):
         self.client.write_srt_file("test_out.srt")
         self.assertEqual(len(self.client.transcript), 1)
 
+    def test_write_srt_skips_partial_that_was_completed(self):
+        for segments in (
+            [{"start": "0.000", "end": "1.000", "text": " Hello wor", "completed": False}],
+            [{"start": "0.000", "end": "1.200", "text": " Hello world.", "completed": True}],
+        ):
+            self.client.on_message(MagicMock(), json.dumps({"uid": self.client.uid, "segments": segments}))
+        self.assertIsNone(self.client.last_segment)
+        self.client.write_srt_file("test_out.srt")
+        self.assertEqual([seg["text"] for seg in self.client.transcript], [" Hello world."])
+
 
 class TestWaitBeforeDisconnect(unittest.TestCase):
     """Tests for Client.wait_before_disconnect()."""
@@ -253,5 +285,225 @@ class TestTeeClientEdgeCases(unittest.TestCase):
             TranscriptionTeeClient([])
 
 
+class TestRecordMicrophoneRate(unittest.TestCase):
+    def setUp(self):
+        self.mock_pyaudio = patch("whisper_live.client.pyaudio.PyAudio").start()
+        self.addCleanup(patch.stopall)
+        self.audio = self.mock_pyaudio.return_value
+        self.audio.get_default_input_device_info.return_value = {"defaultSampleRate": 48000.0}
+        self.stream = MagicMock()
+        self.client = MagicMock(recording=True)
+        self.tee = TranscriptionTeeClient([self.client])
+
+    def _record_chunks(self, n_chunks):
+        audio_packets = []
+
+        def send_packet_to_server(packet):
+            audio_packets.append(packet)
+            if len(audio_packets) == n_chunks:
+                self.client.recording = False
+
+        self.client.send_packet_to_server.side_effect = send_packet_to_server
+        self.stream.read.side_effect = lambda n_frames, exception_on_overflow: np.zeros(n_frames, dtype=np.int16).tobytes()
+        self.tee.record()
+        return sum(len(packet) for packet in audio_packets) // np.dtype(np.float32).itemsize
+
+    def test_16khz_microphone_is_sent_unchanged(self):
+        self.audio.open.return_value = self.stream
+        sent_samples = self._record_chunks(3)
+        self.assertEqual(self.audio.open.call_args.kwargs["rate"], 16000)
+        self.assertEqual(sent_samples, 3 * self.tee.chunk)
+
+    def test_invalid_sample_rate_falls_back_to_device_rate(self):
+        self.audio.open.side_effect = [OSError(pyaudio.paInvalidSampleRate, "Invalid sample rate"), self.stream]
+        sent_samples = self._record_chunks(3)
+        self.assertEqual(self.audio.open.call_args.kwargs["rate"], 48000)
+        # 48 kHz to 16 kHz keeps a third of the samples, minus the resampler's filter delay
+        self.assertAlmostEqual(sent_samples, self.tee.chunk, delta=64)
+
+    def test_other_microphone_errors_are_raised(self):
+        self.audio.open.side_effect = OSError(pyaudio.paDeviceUnavailable, "Device unavailable")
+        with self.assertRaises(OSError):
+            self.tee.record()
+
+
+class TestClientReconnect(unittest.TestCase):
+    """Tests for reconnection logic."""
+
+    @patch("whisper_live.client.websocket.WebSocketApp")
+    @patch("whisper_live.client.pyaudio.PyAudio")
+    def test_reconnect_on_close(self, mock_pyaudio, mock_websocket):
+        mock_pyaudio.return_value.open.return_value = MagicMock()
+        client = Client(host="localhost", port=9090, lang="en", max_retries=2, retry_delay=0)
+        initial_socket = client.client_socket
+        client.on_close(MagicMock(), 1006, "abnormal closure")
+        self.assertEqual(client._retry_count, 1)
+        # A new websocket should have been created
+        self.assertIsNotNone(client.client_socket)
+        client.close_websocket()
+
+    @patch("whisper_live.client.websocket.WebSocketApp")
+    @patch("whisper_live.client.pyaudio.PyAudio")
+    def test_no_reconnect_on_server_error(self, mock_pyaudio, mock_websocket):
+        mock_pyaudio.return_value.open.return_value = MagicMock()
+        client = Client(host="localhost", port=9090, lang="en", max_retries=2, retry_delay=0)
+        client.server_error = True
+        client.on_close(MagicMock(), 1000, "normal")
+        self.assertEqual(client._retry_count, 0)
+        client.close_websocket()
+
+    @patch("whisper_live.client.websocket.WebSocketApp")
+    @patch("whisper_live.client.pyaudio.PyAudio")
+    def test_no_reconnect_when_max_retries_zero(self, mock_pyaudio, mock_websocket):
+        mock_pyaudio.return_value.open.return_value = MagicMock()
+        client = Client(host="localhost", port=9090, lang="en", max_retries=0, retry_delay=0)
+        client.on_close(MagicMock(), 1006, "abnormal closure")
+        self.assertEqual(client._retry_count, 0)
+        client.close_websocket()
+
+    @patch("whisper_live.client.websocket.WebSocketApp")
+    @patch("whisper_live.client.pyaudio.PyAudio")
+    def test_stops_after_max_retries(self, mock_pyaudio, mock_websocket):
+        mock_pyaudio.return_value.open.return_value = MagicMock()
+        client = Client(host="localhost", port=9090, lang="en", max_retries=2, retry_delay=0)
+        client.on_close(MagicMock(), 1006, "closed")
+        client.on_close(MagicMock(), 1006, "closed")
+        self.assertEqual(client._retry_count, 2)
+        # third close should NOT retry
+        client.on_close(MagicMock(), 1006, "closed")
+        self.assertEqual(client._retry_count, 2)
+        client.close_websocket()
+
+
+class TestClientReconnectOnlyOnUnexpectedClose(unittest.TestCase):
+    """Only closes the client did not ask for should trigger a reconnect."""
+
+    def setUp(self):
+        patch("whisper_live.client.websocket.WebSocketApp").start()
+        mock_pyaudio = patch("whisper_live.client.pyaudio.PyAudio").start()
+        self.addCleanup(patch.stopall)
+        mock_pyaudio.return_value.open.return_value = MagicMock()
+        self.client = Client(host="localhost", port=9090, lang="en", max_retries=2, retry_delay=0)
+
+    def tearDown(self):
+        self.client.close_websocket()
+
+    def _disconnect_message(self):
+        return json.dumps({"uid": self.client.uid, "message": "DISCONNECT"})
+
+    def test_no_reconnect_after_close_websocket(self):
+        self.client.close_websocket()
+        self.client.on_close(MagicMock(), 1006, "abnormal closure")
+        self.assertEqual(self.client._retry_count, 0)
+
+    def test_no_reconnect_after_end_of_audio(self):
+        self.client.send_packet_to_server(Client.END_OF_AUDIO.encode("utf-8"))
+        self.client.on_close(MagicMock(), 1006, "server closed after final segment")
+        self.assertEqual(self.client._retry_count, 0)
+
+    def test_no_reconnect_on_normal_close_after_disconnect(self):
+        self.client.on_message(MagicMock(), self._disconnect_message())
+        self.client.on_close(MagicMock(), Client.NORMAL_CLOSURE, "normal")
+        self.assertEqual(self.client._retry_count, 0)
+
+    def test_reconnect_on_abnormal_close_after_disconnect(self):
+        self.client.on_message(MagicMock(), self._disconnect_message())
+        self.client.on_close(MagicMock(), 1006, "abnormal closure")
+        self.assertEqual(self.client._retry_count, 1)
+
+    def test_reconnect_on_normal_close_without_disconnect(self):
+        self.client.on_close(MagicMock(), Client.NORMAL_CLOSURE, "normal")
+        self.assertEqual(self.client._retry_count, 1)
+
+    def test_audio_packets_do_not_mark_a_client_close(self):
+        self.client.send_packet_to_server(b"\x00\x01\x02\x03")
+        self.assertFalse(self.client._client_initiated_close)
+        self.client.on_close(MagicMock(), 1006, "abnormal closure")
+        self.assertEqual(self.client._retry_count, 1)
+
+
+class TestClientKnownSpeakers(unittest.TestCase):
+    """Known speaker references are sent in the handshake."""
+
+    @patch("whisper_live.client.websocket.WebSocketApp")
+    @patch("whisper_live.client.pyaudio.PyAudio")
+    def _make_client(self, mock_pyaudio, mock_websocket, **kwargs):
+        mock_pyaudio.return_value.open.return_value = MagicMock()
+        return Client(host="localhost", port=9090, lang="en", **kwargs)
+
+    def test_known_speakers_included_in_handshake(self):
+        speakers = [{"name": "alice", "audio_base64": "UklGRmZha2U="}]
+        client = self._make_client(known_speakers=speakers)
+        ws = MagicMock()
+        client.on_open(ws)
+        sent = json.loads(ws.send.call_args[0][0])
+        self.assertEqual(sent["known_speakers"], speakers)
+        client.close_websocket()
+
+    def test_handshake_defaults_to_no_known_speakers(self):
+        client = self._make_client()
+        ws = MagicMock()
+        client.on_open(ws)
+        sent = json.loads(ws.send.call_args[0][0])
+        self.assertEqual(sent["known_speakers"], [])
+        client.close_websocket()
+
+
+class TestClientResetTranscript(unittest.TestCase):
+    """Tests for the client side of the transcript reset."""
+
+    @patch("whisper_live.client.websocket.WebSocketApp")
+    @patch("whisper_live.client.pyaudio.PyAudio")
+    def setUp(self, mock_pyaudio, mock_websocket):
+        mock_pyaudio.return_value.open.return_value = MagicMock()
+        self.client = Client(host="localhost", port=9090, lang="en")
+
+    def tearDown(self):
+        self.client.close_websocket()
+
+    def test_reset_transcript_sends_text_control_frame(self):
+        self.client.recording = True
+
+        self.assertTrue(self.client.reset_transcript())
+
+        sent = self.client.client_socket.send.call_args[0][0]
+        self.assertEqual(json.loads(sent), {"reset_transcript": True})
+
+    def test_reset_transcript_requires_ready_connection(self):
+        self.client.recording = False
+
+        self.assertFalse(self.client.reset_transcript())
+
+        self.client.client_socket.send.assert_not_called()
+
+    def test_transcript_reset_ack_clears_local_state(self):
+        self.client.server_backend = "faster_whisper"
+        self.client.recording = True
+        self.client.transcript = [{"start": "0", "end": "1", "text": "old", "completed": True}]
+        self.client.translated_transcript = [{"start": "0", "end": "1", "text": "ancien", "completed": True}]
+        self.client.last_segment = {"text": "old"}
+        self.client.last_received_segment = "old"
+
+        self.client.on_message(MagicMock(), json.dumps({
+            "uid": self.client.uid,
+            "message": "TRANSCRIPT_RESET",
+        }))
+
+        self.assertEqual(self.client.transcript, [])
+        self.assertEqual(self.client.translated_transcript, [])
+        self.assertIsNone(self.client.last_segment)
+        self.assertIsNone(self.client.last_received_segment)
+
+    def test_tee_client_resets_every_client(self):
+        tee = TranscriptionTeeClient.__new__(TranscriptionTeeClient)
+        first, second = MagicMock(), MagicMock()
+        tee.clients = [first, second]
+
+        tee.reset_transcripts()
+
+        first.reset_transcript.assert_called_once()
+        second.reset_transcript.assert_called_once()
+
 if __name__ == "__main__":
     unittest.main()
+

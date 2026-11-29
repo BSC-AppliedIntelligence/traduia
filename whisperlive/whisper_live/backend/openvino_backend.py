@@ -31,6 +31,9 @@ class ServeClientOpenVINO(ServeClientBase):
         max_uncommitted_audio_s=0.0,
         context_overlap_s=1.0,
         latency_logging=False,
+        hotwords=None,
+        diarization=None,
+        translation_queue=None,
     ):
         """
         Initialize a ServeClient instance.
@@ -46,11 +49,16 @@ class ServeClientOpenVINO(ServeClientBase):
             client_uid (str, optional): A unique identifier for the client. Defaults to None.
             model (str, optional): Huggingface model_id for a valid OpenVINO model.
             initial_prompt (str, optional): Prompt for whisper inference. Defaults to None.
+            hotwords (str, optional): Hotwords to boost recognition of specific terms. Defaults to None.
             single_model (bool, optional): Whether to instantiate a new model for each client connection. Defaults to False.
             send_last_n_segments (int, optional): Number of most recent segments to send to the client. Defaults to 10.
             no_speech_thresh (float, optional): Segments with no speech probability above this threshold will be discarded. Defaults to 0.45.
             clip_audio (bool, optional): Whether to clip audio with no valid segments. Defaults to False.
             same_output_threshold (int, optional): Number of repeated outputs before considering it as a valid segment. Defaults to 10.
+            diarization (SpeakerDiarizer, optional): Diarizer used to label completed segments with a
+                speaker. Defaults to None (diarization disabled).
+            translation_queue (queue.Queue, optional): Queue that completed segments are pushed to for a
+                separate translation thread to consume. Defaults to None (translation disabled).
         """
         super().__init__(
             client_uid,
@@ -59,16 +67,19 @@ class ServeClientOpenVINO(ServeClientBase):
             no_speech_thresh,
             clip_audio,
             same_output_threshold,
-            None,
-            max_uncommitted_audio_s,
-            context_overlap_s,
-            latency_logging,
+            max_uncommitted_audio_s=max_uncommitted_audio_s,
+            context_overlap_s=context_overlap_s,
+            latency_logging=latency_logging,
+            translation_queue=translation_queue,
+            diarization=diarization,
         )
         self.language = "en" if language is None else language
         if not self.language.startswith("<|"):
             self.language = f"<|{self.language}|>"
 
         self.task = "transcribe" if task is None else task
+        self.initial_prompt = initial_prompt
+        self.hotwords = hotwords
 
         self.clip_audio = True
 
@@ -132,7 +143,11 @@ class ServeClientOpenVINO(ServeClientBase):
         """
         if ServeClientOpenVINO.SINGLE_MODEL:
             ServeClientOpenVINO.SINGLE_MODEL_LOCK.acquire()
-        result = self.transcriber.transcribe(input_sample)
+        result = self.transcriber.transcribe(
+            input_sample,
+            initial_prompt=self.initial_prompt,
+            hotwords=self.hotwords,
+        )
         if ServeClientOpenVINO.SINGLE_MODEL:
             ServeClientOpenVINO.SINGLE_MODEL_LOCK.release()
         return result

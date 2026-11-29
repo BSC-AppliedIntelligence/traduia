@@ -1,0 +1,3 @@
+# Full server requirements for the "-full" GPU image: every backend plus speaker diarization.
+-r server.txt
+pyannote.audio

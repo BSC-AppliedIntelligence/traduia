@@ -18,7 +18,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SWARM = ROOT / "swarm"
 APP_STACK = SWARM / "stack.yml"
-RELEASE = ROOT / "releases" / "2026.11.26.json"
+RELEASE = ROOT / "releases" / "2026.11.29.json"
 REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)")
 
 

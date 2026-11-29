@@ -1,8 +1,11 @@
+import os
+import shutil
+import tempfile
 import unittest
+import urllib.error
 from unittest.mock import patch, MagicMock
 
 import numpy as np
-import torch
 
 from whisper_live.vad import VoiceActivityDetection, VoiceActivityDetector
 
@@ -16,28 +19,28 @@ class TestVoiceActivityDetectionValidation(unittest.TestCase):
         self.vad.sample_rates = [8000, 16000]
 
     def test_1d_input_unsqueezed(self):
-        x = torch.randn(512)
+        x = np.random.randn(512).astype(np.float32)
         x_out, sr_out = self.vad._validate_input(x, 16000)
-        self.assertEqual(x_out.dim(), 2)
+        self.assertEqual(x_out.ndim, 2)
         self.assertEqual(sr_out, 16000)
 
     def test_3d_input_raises(self):
-        x = torch.randn(1, 1, 512)
+        x = np.random.randn(1, 1, 512).astype(np.float32)
         with self.assertRaises(ValueError):
             self.vad._validate_input(x, 16000)
 
     def test_unsupported_sample_rate_raises(self):
-        x = torch.randn(1, 512)
+        x = np.random.randn(1, 512).astype(np.float32)
         with self.assertRaises(ValueError):
             self.vad._validate_input(x, 44100)
 
     def test_too_short_audio_raises(self):
-        x = torch.randn(1, 1)
+        x = np.random.randn(1, 1).astype(np.float32)
         with self.assertRaises(ValueError):
             self.vad._validate_input(x, 16000)
 
     def test_downsample_multiple_of_16k(self):
-        x = torch.randn(1, 512 * 3)
+        x = np.random.randn(1, 512 * 3).astype(np.float32)
         x_out, sr_out = self.vad._validate_input(x, 48000)
         self.assertEqual(sr_out, 16000)
         self.assertEqual(x_out.shape[1], 512)
@@ -62,29 +65,46 @@ class TestVoiceActivityDetectionStateReset(unittest.TestCase):
         self.assertEqual(self.vad._state.shape, (2, 1, 128))
 
 
+def _write_model(url, filename):
+    with open(filename, "wb") as model_file:
+        model_file.write(b"onnx model")
+
+
 class TestVoiceActivityDetectionDownload(unittest.TestCase):
     """Tests for the model download function."""
 
-    @patch("os.path.exists", return_value=True)
-    def test_skips_download_if_exists(self, mock_exists):
-        path = VoiceActivityDetection.download()
-        self.assertTrue(path.endswith("silero_vad.onnx"))
+    def setUp(self):
+        home = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, home)
+        patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}).start()
+        self.addCleanup(patch.stopall)
+        self.model_path = os.path.join(home, ".cache", "whisper-live", "silero_vad.onnx")
 
-    @patch("os.path.exists", return_value=False)
-    @patch("subprocess.run")
-    @patch("os.makedirs")
-    def test_downloads_if_missing(self, mock_makedirs, mock_run, mock_exists):
-        path = VoiceActivityDetection.download()
-        mock_run.assert_called_once()
-        self.assertIn("silero_vad.onnx", path)
+    @patch("urllib.request.urlretrieve")
+    def test_skips_download_if_exists(self, mock_urlretrieve):
+        os.makedirs(os.path.dirname(self.model_path))
+        _write_model(None, self.model_path)
+        self.assertEqual(VoiceActivityDetection.download(), self.model_path)
+        mock_urlretrieve.assert_not_called()
 
-    @patch("os.path.exists", return_value=False)
-    @patch("subprocess.run", side_effect=Exception("wget not found"))
-    @patch("os.makedirs")
-    def test_handles_download_failure(self, mock_makedirs, mock_run, mock_exists):
-        # should not raise, just prints an error
-        with self.assertRaises(Exception):
+    @patch("urllib.request.urlretrieve", side_effect=_write_model)
+    def test_downloads_if_missing(self, mock_urlretrieve):
+        path = VoiceActivityDetection.download()
+        self.assertEqual(path, self.model_path)
+        with open(path, "rb") as model_file:
+            self.assertEqual(model_file.read(), b"onnx model")
+
+    @patch("urllib.request.urlretrieve")
+    def test_failed_download_raises_and_leaves_no_model(self, mock_urlretrieve):
+        def interrupted_download(url, filename):
+            with open(filename, "wb") as model_file:
+                model_file.write(b"onn")
+            raise urllib.error.URLError("connection reset")
+
+        mock_urlretrieve.side_effect = interrupted_download
+        with self.assertRaises(urllib.error.URLError):
             VoiceActivityDetection.download()
+        self.assertFalse(os.path.exists(self.model_path))
 
 
 class TestVoiceActivityDetectorThreshold(unittest.TestCase):
@@ -97,7 +117,7 @@ class TestVoiceActivityDetectorThreshold(unittest.TestCase):
         detector.threshold = 0.5
         detector.frame_rate = 16000
 
-        mock_probs = torch.tensor([[0.9, 0.8, 0.7]])
+        mock_probs = np.array([[0.9, 0.8, 0.7]])
         with patch.object(detector.model, "audio_forward", return_value=mock_probs):
             result = detector(np.random.randn(16000).astype(np.float32))
         self.assertTrue(result)
@@ -109,7 +129,7 @@ class TestVoiceActivityDetectorThreshold(unittest.TestCase):
         detector.threshold = 0.5
         detector.frame_rate = 16000
 
-        mock_probs = torch.tensor([[0.1, 0.2, 0.3]])
+        mock_probs = np.array([[0.1, 0.2, 0.3]])
         with patch.object(detector.model, "audio_forward", return_value=mock_probs):
             result = detector(np.random.randn(16000).astype(np.float32))
         self.assertFalse(result)
@@ -121,7 +141,7 @@ class TestVoiceActivityDetectorThreshold(unittest.TestCase):
         detector.threshold = 0.95
         detector.frame_rate = 16000
 
-        mock_probs = torch.tensor([[0.9]])
+        mock_probs = np.array([[0.9]])
         with patch.object(detector.model, "audio_forward", return_value=mock_probs):
             result = detector(np.random.randn(16000).astype(np.float32))
         self.assertFalse(result)

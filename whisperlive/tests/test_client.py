@@ -1,12 +1,13 @@
 import json
 import os
-import scipy
+import wave
 import websocket
 import copy
 import unittest
+from io import StringIO
 from unittest.mock import patch, MagicMock
 from whisper_live.client import Client, TranscriptionClient, TranscriptionTeeClient
-from whisper_live.utils import resample
+from whisper_live.utils import print_transcript, resample
 from pathlib import Path
 
 
@@ -43,21 +44,25 @@ class TestClientWebSocketCommunication(BaseTestCase):
 
 class TestClientCallbacks(BaseTestCase):
     def test_on_open(self):
-        expected_message = json.dumps({
-            "uid": self.client.uid,
-            "language": self.client.language,
-            "task": self.client.task,
-            "model": self.client.model,
-            "use_vad": True,
-            "send_last_n_segments": 10,
-            "no_speech_thresh": 0.45,
-            "clip_audio": False,
-            "same_output_threshold": 10,
-            "enable_translation": False,
-            "target_language": "fr",
-        })
+
         self.client.on_open(self.mock_ws_app)
-        self.mock_ws_app.send.assert_called_with(expected_message)
+        self.mock_ws_app.send.assert_called_once()
+        sent_message = json.loads(self.mock_ws_app.send.call_args[0][0])
+        self.assertEqual(sent_message["uid"], self.client.uid)
+        self.assertEqual(sent_message["language"], self.client.language)
+        self.assertEqual(sent_message["task"], self.client.task)
+        self.assertEqual(sent_message["model"], self.client.model)
+        self.assertTrue(sent_message["use_vad"])
+        self.assertEqual(sent_message["send_last_n_segments"], 10)
+        self.assertAlmostEqual(sent_message["no_speech_thresh"], 0.45)
+        self.assertFalse(sent_message["clip_audio"])
+        self.assertEqual(sent_message["same_output_threshold"], 10)
+        self.assertFalse(sent_message["enable_translation"])
+        self.assertEqual(sent_message["target_language"], "fr")
+        self.assertIsNone(sent_message["hotwords"])
+        self.assertFalse(sent_message["enable_diarization"])
+        self.assertEqual(sent_message["max_speakers"], 10)
+        self.assertFalse(sent_message["word_timestamps"])
 
     def test_on_message(self):
         message = json.dumps(
@@ -106,16 +111,91 @@ class TestAudioResampling(unittest.TestCase):
         expected_sr = 16000
         resampled_audio = resample(original_audio, expected_sr)
 
-        sr, _ = scipy.io.wavfile.read(resampled_audio)
+        with wave.open(resampled_audio) as wav_file:
+            sr = wav_file.getframerate()
         self.assertEqual(sr, expected_sr)
 
         os.remove(resampled_audio)
+
+
+class TestPrintTranscript(unittest.TestCase):
+    @patch("whisper_live.utils.shutil.get_terminal_size")
+    @patch("sys.stdout", new_callable=StringIO)
+    def test_print_transcript_respects_narrow_terminals(self, mock_stdout, mock_terminal_size):
+        mock_terminal_size.return_value = os.terminal_size((20, 20))
+
+        print_transcript(["This transcript should still wrap cleanly on a narrow terminal."])
+
+        output_lines = [line for line in mock_stdout.getvalue().splitlines() if line.strip()]
+        self.assertGreater(len(output_lines), 1)
+        self.assertTrue(all(len(line) <= 20 for line in output_lines))
+
+    @patch("whisper_live.utils.shutil.get_terminal_size")
+    @patch("sys.stdout", new_callable=StringIO)
+    def test_print_transcript_indents_timestamp_continuations(self, mock_stdout, mock_terminal_size):
+        mock_terminal_size.return_value = os.terminal_size((32, 20))
+
+        print_transcript(
+            [{"start": "00:00", "end": "00:05", "text": "This line should wrap and keep its timestamp indentation."}],
+            timestamps=True,
+        )
+
+        output_lines = [line.rstrip() for line in mock_stdout.getvalue().splitlines() if line.strip()]
+        self.assertGreater(len(output_lines), 1)
+        self.assertTrue(output_lines[1].startswith(" " * len("[00:00 -> 00:05] ")))
+
+    @patch("whisper_live.utils.shutil.get_terminal_size")
+    @patch("sys.stdout", new_callable=StringIO)
+    def test_print_transcript_honors_max_lines(self, mock_stdout, mock_terminal_size):
+        mock_terminal_size.return_value = os.terminal_size((80, 20))
+
+        print_transcript([f"segment {i} of the running transcript. " for i in range(10)], max_lines=4)
+
+        output_lines = [line for line in mock_stdout.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(output_lines), 4)
+        self.assertNotIn("segment 0", "".join(output_lines))
+
+    @patch("whisper_live.utils.shutil.get_terminal_size")
+    @patch("sys.stdout", new_callable=StringIO)
+    def test_print_transcript_defaults_to_three_lines(self, mock_stdout, mock_terminal_size):
+        mock_terminal_size.return_value = os.terminal_size((80, 20))
+
+        print_transcript([f"segment {i} of the running transcript. " for i in range(10)])
+
+        output_lines = [line for line in mock_stdout.getvalue().splitlines() if line.strip()]
+        self.assertEqual(len(output_lines), 3)
+
+
+class TestTranscriptDisplay(BaseTestCase):
+    @patch("whisper_live.utils.shutil.get_terminal_size")
+    @patch("sys.stdout", new_callable=StringIO)
+    def test_display_segments_controls_printed_lines(self, mock_stdout, mock_terminal_size):
+        mock_terminal_size.return_value = os.terminal_size((80, 20))
+        self.client.display_segments = 8
+        self.client.transcript = [
+            {"start": str(i), "end": str(i + 1), "text": f"segment {i} of the running transcript. "}
+            for i in range(8)
+        ]
+
+        self.client.process_segments([{"start": "8", "end": "9", "text": "tail", "completed": False}])
+
+        output = mock_stdout.getvalue()
+        output_lines = [line for line in output.splitlines() if line.strip()]
+        self.assertGreater(len(output_lines), 3)
+        self.assertIn("segment 0", output)
 
 
 class TestSendingAudioPacket(BaseTestCase):
     def test_send_packet(self):
         self.client.send_packet_to_server(self.mock_audio_packet)
         self.client.client_socket.send.assert_called_with(self.mock_audio_packet, websocket.ABNF.OPCODE_BINARY)
+
+    def test_send_packet_propagates_websocket_error(self):
+        error = websocket.WebSocketConnectionClosedException("connection closed")
+        self.client.client_socket.send.side_effect = error
+
+        with self.assertRaises(websocket.WebSocketConnectionClosedException):
+            self.client.send_packet_to_server(self.mock_audio_packet)
 
 class TestTee(BaseTestCase):
     @patch('whisper_live.client.websocket.WebSocketApp')

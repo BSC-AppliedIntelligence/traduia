@@ -1,0 +1,16 @@
+# Minimal server requirements for the faster_whisper backend (what the GPU images install by default).
+# Optional features need requirements/server.txt instead: diarization (pyannote/torch), the translation backend
+# (transformers/torch), and the OpenVINO / TensorRT backends.
+faster-whisper==1.2.0
+# faster-whisper imports requests but does not declare it (huggingface_hub 1.x no longer pulls it in)
+requests
+websockets
+onnxruntime>=1.20.0,<2
+# PyAV 19 dropped the metadata_errors argument that faster-whisper's decode_audio passes
+av<19
+numpy>=1.26.4,<2.5
+tokenizers>=0.20.3,<0.23
+fastapi
+uvicorn
+python-multipart
+prometheus_client

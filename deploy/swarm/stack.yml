@@ -144,7 +144,7 @@ services:
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?LIVEKIT_API_KEY required}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET required}
   whisperlive:
-    image: ${WHISPERLIVE_IMAGE:-ghcr.io/bsc-appliedintelligence/traduia/whisperlive:2026.11.26@sha256:5ff6b2c492baf84a968646685954eca4bc728f685563223b3b08e071f4601564}
+    image: ${WHISPERLIVE_IMAGE:-ghcr.io/bsc-appliedintelligence/traduia/whisperlive:2026.11.29@sha256:0df9755b117a70dbfe8e82997fee6fa3f933d10882be184f5d4662135473cde4}
     networks:
     - backend
     deploy:

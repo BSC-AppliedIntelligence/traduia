@@ -5,7 +5,6 @@ import queue
 from types import SimpleNamespace
 import threading
 import time
-import torch
 import ctranslate2
 from huggingface_hub import snapshot_download
 
@@ -56,10 +55,27 @@ def configured_fast_prefix(model):
              and model == BSC_MODEL) or experimental_fast_prefix(model))
 
 
+def select_device_and_compute_type():
+    if ctranslate2.get_cuda_device_count() == 0:
+        return "cpu", "int8"
+    if "float16" in ctranslate2.get_supported_compute_types("cuda"):
+        return "cuda", "float16"
+    return "cuda", "float32"
+
+
 class ServeClientFasterWhisper(ServeClientBase):
     SINGLE_MODEL = None
     SINGLE_MODEL_LOCK = threading.Lock()
+    BATCH_WAIT_TIMEOUT_SECONDS = 30
     BATCH_WORKER = None
+    BATCH_WORKER_LOCK = threading.Lock()
+    # the batched GPU path encodes one 30 s window, longer requests fall back to serial transcribe
+    BATCH_MAX_CHUNK_S = 30
+    # Defaults for attributes set in __init__, so partially constructed clients (tests, subclasses) behave.
+    stable_prefix = None
+    model_selection = None
+    hotwords = None
+    word_timestamps = False
 
     def __init__(
         self,
@@ -84,6 +100,9 @@ class ServeClientFasterWhisper(ServeClientBase):
         latency_logging=False,
         model_selection=None,
         caption_protocols=None,
+        hotwords=None,
+        diarization=None,
+        word_timestamps=False,
     ):
         """
         Initialize a ServeClient instance.
@@ -114,9 +133,11 @@ class ServeClientFasterWhisper(ServeClientBase):
             clip_audio,
             same_output_threshold,
             translation_queue,
-            max_uncommitted_audio_s,
-            context_overlap_s,
-            latency_logging,
+            max_uncommitted_audio_s=max_uncommitted_audio_s,
+            context_overlap_s=context_overlap_s,
+            latency_logging=latency_logging,
+            diarization=diarization,
+            word_timestamps=word_timestamps,
         )
         self.cache_path = cache_path
         self.model_sizes = [
@@ -143,21 +164,9 @@ class ServeClientFasterWhisper(ServeClientBase):
             raise ModelSelectionError("unsupported_prefix_client",
                                       "Stable-prefix confirmation requires a compatible unbatched caption client and a bounded audio window.")
 
-        device = "cpu"
-        if torch.cuda.is_available():
-            try:
-                ctranslate2.get_supported_compute_types("cuda")
-                device = "cuda"
-            except Exception as e:
-                logging.warning(
-                    "Torch reports CUDA is available but CTranslate2 cannot use it (%s). Falling back to CPU.",
-                    e,
-                )
-        if device == "cuda":
-            major, _ = torch.cuda.get_device_capability(device)
-            self.compute_type = "float16" if major >= 7 else "float32"
-        else:
-            self.compute_type = "int8"
+        self.hotwords = hotwords
+
+        device, self.compute_type = select_device_and_compute_type()
 
         self.device = device
 
@@ -184,10 +193,11 @@ class ServeClientFasterWhisper(ServeClientBase):
                 self.model_size_or_path = self._model_lease.model_id
             elif single_model:
                 if ServeClientFasterWhisper.SINGLE_MODEL is None:
-                    self.create_model(device)
-                    ServeClientFasterWhisper.SINGLE_MODEL = self.transcriber
-                else:
-                    self.transcriber = ServeClientFasterWhisper.SINGLE_MODEL
+                    with ServeClientFasterWhisper.SINGLE_MODEL_LOCK:
+                        if ServeClientFasterWhisper.SINGLE_MODEL is None:
+                            self.create_model(device)
+                            ServeClientFasterWhisper.SINGLE_MODEL = self.transcriber
+                self.transcriber = ServeClientFasterWhisper.SINGLE_MODEL
             else:
                 self.create_model(device)
         except Exception as e:
@@ -348,7 +358,7 @@ class ServeClientFasterWhisper(ServeClientBase):
                 # The worker can be attached after the first client is created.
                 logging.warning("Stable-prefix research disabled for batched inference")
                 self.stable_prefix = None
-            from whisper_live.batch_inference import BatchRequest
+            from whisper_live.batch_inference import BatchRequest, prepare_features
             request = BatchRequest(
                 audio=input_sample,
                 language=self.language,
@@ -356,9 +366,18 @@ class ServeClientFasterWhisper(ServeClientBase):
                 initial_prompt=self.initial_prompt,
                 use_vad=self.use_vad,
                 vad_parameters=self.vad_parameters if self.use_vad else None,
+                word_timestamps=self.word_timestamps,
+                hotwords=self.hotwords,
+                client_uid=self.client_uid,
             )
+            if not request.word_timestamps:
+                prepare_features(self.transcriber, request)
             ServeClientFasterWhisper.BATCH_WORKER.submit(request)
-            request.future.wait(timeout=30)
+            if not request.future.wait(timeout=self.BATCH_WAIT_TIMEOUT_SECONDS):
+                request.abandoned = True
+                raise TimeoutError(
+                    f"batch inference gave no result within {self.BATCH_WAIT_TIMEOUT_SECONDS}s"
+                )
             if request.error:
                 raise request.error
             if self.language is None and request.info is not None:
@@ -374,7 +393,7 @@ class ServeClientFasterWhisper(ServeClientBase):
             fast = isinstance(self.stable_prefix, FastTextPrefix)
             if fast:
                 self._fast_samples = input_sample.copy()
-            alignment_options = {"word_timestamps": True} if self.stable_prefix is not None and not fast else {}
+            alignment_options = {"word_timestamps": self.word_timestamps or (self.stable_prefix is not None and not fast)}
             if fast and self.model_size_or_path == BSC_MODEL:
                 # This checkpoint's native timestamp generation can trigger
                 # long fallback decoding even on short inputs. Prefix IDs do
@@ -387,6 +406,7 @@ class ServeClientFasterWhisper(ServeClientBase):
                 task=self.task,
                 vad_filter=self.use_vad,
                 vad_parameters=self.vad_parameters if self.use_vad else None,
+                hotwords=self.hotwords,
                 **alignment_options)
         finally:
             if lock is not None:
@@ -412,6 +432,10 @@ class ServeClientFasterWhisper(ServeClientBase):
                              self.client_uid, duration, limit)
                 samples = samples[:int(limit * self.RATE)]
                 duration = len(samples) / self.RATE
+        if ServeClientFasterWhisper.BATCH_WORKER is not None and duration > self.BATCH_MAX_CHUNK_S:
+            # the batched GPU path encodes one 30 s window
+            samples = samples[: self.BATCH_MAX_CHUNK_S * self.RATE]
+            duration = float(self.BATCH_MAX_CHUNK_S)
         return samples, duration
 
     def _buffer_trim_samples(self):
