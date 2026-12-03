@@ -87,7 +87,7 @@ members of that network share its trust boundary.
 
 The variables are listed, with comments, in [`stack.env.example`](stack.env.example). Highlights:
 
-- **Images.** The defaults are the reference images on `ghcr.io` (release `2026.11.29`, `tag@digest`).
+- **Images.** The defaults are the reference images on `ghcr.io` (release `2026.12.03`, `tag@digest`).
   Set `BSC_BACKSTAGE_IMAGE`, `BSC_STAGE_IMAGE`, `WHISPERLIVE_IMAGE`, `BSC_MODELSKIT_IMAGE` or `LIVEKIT_IMAGE` to use your own.
 - **Secrets.** `init-env.py` generates `LIVEKIT_API_SECRET`, `POSTGRES_PASSWORD`, `JWT_SECRET` and the two Supabase keys
   (`SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_KEY`: HS256 JWTs signed with `JWT_SECRET`, roles `anon` / `service_role`).

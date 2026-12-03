@@ -1,21 +1,33 @@
 # =============================================================================
-# AINA Translator - multi-arch GPU image with source-built CTranslate2 (slim)
+# AINA Translator - multi-arch GPU image (amd64 + arm64 / DGX Spark)
 # =============================================================================
-# Two stages: CTranslate2 is compiled with CUDA support in the (large) devel image, and only the compiled library,
-# the Python environment and the application are copied into the CUDA *runtime* image. The result is a fraction of
-# the size of a single-stage build, which would also ship the compilers, Nsight tools and the CTranslate2 build tree.
+# Two stages:
+# - amd64 uses the official CTranslate2 wheel from PyPI (CUDA 12, includes Ada
+#   and Blackwell), avoiding a long source compile on amd64 builders.
+# - arm64 compiles CTranslate2 >= 4.9 from source with CUDA/cuDNN in the devel
+#   image, because PyPI aarch64 wheels are CPU-only and CTranslate2 < 4.9
+#   dropped two-digit CUDA architectures (sm_120/sm_121) via FindCUDA.
+# Only /opt/ctranslate2/lib, the Python environment (/opt/venv) and app.py are
+# copied into the CUDA runtime image.
+
+ARG CUDA_VERSION=12.9.1
 
 # ---- build stage -------------------------------------------------------------
-FROM nvidia/cuda:12.8.1-cudnn-devel-ubuntu22.04 AS build
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-devel-ubuntu22.04 AS build
 
+ARG TARGETARCH
 ARG DEBIAN_FRONTEND=noninteractive
-ARG CTRANSLATE2_VERSION=v4.7.1
+ARG CTRANSLATE2_VERSION=v4.9.1
 ARG CTRANSLATE2_INSTALL_PREFIX=/opt/ctranslate2
+# CMake syntax: N-real = SASS only; N = SASS + PTX. 121 = GB10 (DGX Spark), 120 = RTX 50 / RTX PRO Blackwell.
+# Add 90-real for GH200, 87-real for Jetson Orin, 100-real for GB200, 86-real/89-real for Ampere/Ada.
+ARG CUDA_ARCHITECTURES=120-real;121
+# Parallel nvcc jobs; each can take several GB of RAM. Raise on an idle machine.
+ARG BUILD_JOBS=6
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
-        cmake \
         git \
         libopenblas-dev \
         ninja-build \
@@ -27,43 +39,53 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-venv \
         python3-wheel \
     && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m pip install --no-cache-dir "cmake>=3.24,<4"
 
-# Build and install CTranslate2 from source with CUDA enabled. This avoids the PyPI arm64 wheel path, which can
-# resolve to a CPU-only CTranslate2 build.
-WORKDIR /tmp
-RUN git clone --recursive --depth 1 --branch "${CTRANSLATE2_VERSION}" https://github.com/OpenNMT/CTranslate2.git ctranslate2-src
-
-WORKDIR /tmp/ctranslate2-src
-RUN cmake -S . -B build -GNinja \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="${CTRANSLATE2_INSTALL_PREFIX}" \
-        -DBUILD_CLI=OFF \
-        -DWITH_CUDA=ON \
-        -DWITH_CUDNN=ON \
-        -DWITH_MKL=OFF \
-        -DWITH_DNNL=OFF \
-        -DWITH_OPENBLAS=ON \
-        -DOPENMP_RUNTIME=COMP \
-        -DCUDA_DYNAMIC_LOADING=ON \
-    && cmake --build build --parallel \
-    && cmake --install build
-
-# Python environment: the source-built ctranslate2 wheel plus the application dependencies (without the PyPI
-# ctranslate2 wheel).
 RUN python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir -U "pip>=24"
-WORKDIR /tmp/ctranslate2-src/python
-ENV CTRANSLATE2_ROOT=${CTRANSLATE2_INSTALL_PREFIX}
-RUN /opt/venv/bin/pip install --no-cache-dir -r install_requirements.txt \
-    && /opt/venv/bin/python setup.py bdist_wheel \
-    && /opt/venv/bin/pip install --no-cache-dir dist/*.whl
+
+# amd64: install the official CUDA-enabled PyPI wheel.
+# arm64: compile CTranslate2 from source with CUDA/cuDNN and verify Blackwell kernels.
+WORKDIR /tmp
+RUN arch="${TARGETARCH:-$(dpkg --print-architecture)}" \
+    && if [ "${arch}" = "amd64" ] || [ "${arch}" = "x86_64" ]; then \
+        mkdir -p "${CTRANSLATE2_INSTALL_PREFIX}/lib" \
+        && /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: "ctranslate2==${CTRANSLATE2_VERSION#v}"; \
+    else \
+        git clone --recursive --depth 1 --shallow-submodules --branch "${CTRANSLATE2_VERSION}" \
+            https://github.com/OpenNMT/CTranslate2.git /tmp/ctranslate2-src \
+        && cd /tmp/ctranslate2-src \
+        && cmake -S . -B build -GNinja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${CTRANSLATE2_INSTALL_PREFIX}" \
+            -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" \
+            -DBUILD_CLI=OFF \
+            -DWITH_CUDA=ON \
+            -DWITH_CUDNN=ON \
+            -DWITH_MKL=OFF \
+            -DWITH_DNNL=OFF \
+            -DWITH_OPENBLAS=ON \
+            -DOPENMP_RUNTIME=COMP \
+            -DCUDA_DYNAMIC_LOADING=ON \
+        && cmake --build build --parallel "${BUILD_JOBS}" \
+        && cmake --install build \
+        && cuobjdump --list-elf "${CTRANSLATE2_INSTALL_PREFIX}/lib/libctranslate2.so" | grep -oE "sm_[0-9]+" | sort | uniq -c \
+        && { cuobjdump --list-elf "${CTRANSLATE2_INSTALL_PREFIX}/lib/libctranslate2.so" | grep -qE "sm_12[01]" \
+             || { echo "libctranslate2 has no Blackwell (sm_120/sm_121) kernels: check CUDA_ARCHITECTURES" >&2; exit 1; }; } \
+        && cd /tmp/ctranslate2-src/python \
+        && /opt/venv/bin/pip install --no-cache-dir -r install_requirements.txt \
+        && CTRANSLATE2_ROOT="${CTRANSLATE2_INSTALL_PREFIX}" /opt/venv/bin/python setup.py bdist_wheel \
+        && /opt/venv/bin/pip install --no-cache-dir dist/*.whl \
+        && rm -rf /tmp/ctranslate2-src; \
+    fi
 
 COPY requirements.txt /tmp/requirements.txt
 RUN grep -vE '^ctranslate2([<=>].*)?$' /tmp/requirements.txt > /tmp/requirements.no-ct2.txt \
-    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.no-ct2.txt
+    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements.no-ct2.txt \
+    && rm -f /tmp/requirements.txt /tmp/requirements.no-ct2.txt
 
 # ---- runtime stage -----------------------------------------------------------
-FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04
+FROM nvidia/cuda:${CUDA_VERSION}-cudnn-runtime-ubuntu22.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG TARGETARCH
@@ -107,7 +129,7 @@ RUN ln -sf /usr/bin/python3 /usr/local/bin/python
 
 WORKDIR /app
 
-# Verify the source-built Python extension imports. The actual CUDA device count must be checked at runtime because
+# Verify the Python extension imports. The actual CUDA device count must be checked at runtime because
 # Docker builds normally do not expose GPUs.
 RUN python -c "import ctranslate2, pyonmttok, fastapi, huggingface_hub; print('ctranslate2', ctranslate2.__version__)"
 

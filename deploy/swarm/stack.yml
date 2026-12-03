@@ -202,7 +202,7 @@ services:
       source: ${TRADUIA_DATA_DIR:-/data/traduia}/cache/whisperlive
       target: /workspace
   modelskit:
-    image: ${BSC_MODELSKIT_IMAGE:-ghcr.io/bsc-appliedintelligence/traduia/modelskit:2026.11.26@sha256:52d9b2e5f4856f4867e21aaf00f09f0ac0cb62d13fef3261f015228e343aabfd}
+    image: ${BSC_MODELSKIT_IMAGE:-ghcr.io/bsc-appliedintelligence/traduia/modelskit:2026.12.03@sha256:9f458a86173b30c661325992db43a446d32649a2605bd494d90fd137d18a6079}
     networks:
     - backend
     deploy:
