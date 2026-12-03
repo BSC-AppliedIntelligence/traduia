@@ -11,8 +11,8 @@
       "digest": "sha256:e0977766a862a646c738e7110e799768118b2ddf4c5288468960272a269c6f5a"
     },
     "whisperlive": {
-      "image": "ghcr.io/bsc-appliedintelligence/traduia/whisperlive:2026.11.29",
-      "digest": "sha256:0df9755b117a70dbfe8e82997fee6fa3f933d10882be184f5d4662135473cde4"
+      "image": "ghcr.io/bsc-appliedintelligence/traduia/whisperlive:2026.12.03",
+      "digest": "sha256:e6d035eed08f1c69a9a98aac329e3ca5ee38b20b47fb4ae1ea55dc9040ca1d9f"
     },
     "modelskit": {
       "image": "ghcr.io/bsc-appliedintelligence/traduia/modelskit:2026.12.03",

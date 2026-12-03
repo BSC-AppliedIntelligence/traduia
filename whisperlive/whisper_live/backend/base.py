@@ -71,6 +71,7 @@ class ServeClientBase(object):
         latency_logging=False,
         diarization=None,
         word_timestamps=False,
+        min_new_audio_s=0.0,
     ):
         self.client_uid = client_uid
         self.websocket = websocket
@@ -80,9 +81,12 @@ class ServeClientBase(object):
         self.same_output_threshold = same_output_threshold
         self.max_uncommitted_audio_s = max(0.0, float(max_uncommitted_audio_s or 0.0))
         self.context_overlap_s = max(0.0, float(context_overlap_s or 0.0))
+        self.min_new_audio_s = max(0.0, float(min_new_audio_s or 0.0))
         self.latency_logging = bool(latency_logging)
         self.diarization = diarization
         self.word_timestamps = word_timestamps
+        self._last_pass_audio_end = None
+        self._last_pass_monotonic = None
 
         self.frames = b""
         self.timestamp_offset = 0.0
@@ -179,10 +183,22 @@ class ServeClientBase(object):
                 self.frames_ready.clear()
                 self.frames_ready.wait(timeout=self.AUDIO_WAIT_TIMEOUT_S)
                 continue
+            if self.min_new_audio_s > 0.0 and self._last_pass_audio_end is not None:
+                audio_end = self.timestamp_offset + duration
+                idle_s = time.monotonic() - self._last_pass_monotonic
+                if (audio_end >= self._last_pass_audio_end
+                        and (audio_end - self._last_pass_audio_end) < self.min_new_audio_s
+                        and idle_s < max(1.0, self.min_new_audio_s * 2.0)):
+                    self.frames_ready.clear()
+                    self.frames_ready.wait(timeout=min(self.AUDIO_WAIT_TIMEOUT_S, self.min_new_audio_s))
+                    continue
             try:
                 input_sample = input_bytes.copy()
+                pass_audio_end = self.timestamp_offset + duration
                 t0 = time.time()
                 result = self.transcribe_audio(input_sample)
+                self._last_pass_audio_end = pass_audio_end
+                self._last_pass_monotonic = time.monotonic()
 
                 if result is None or self.language is None:
                     self.skip_audio(duration)
@@ -249,6 +265,8 @@ class ServeClientBase(object):
             self.pending_segment = None
             self.same_output_count = 0
             self.end_time_for_same_output = None
+            self._last_pass_audio_end = None
+            self._last_pass_monotonic = None
             if pending_frames is None:
                 self.frames_ready.clear()
             else:
@@ -768,6 +786,8 @@ class ServeClientBase(object):
         else:
             self.same_output_count = 0
             self.end_time_for_same_output = None
+            self._last_pass_audio_end = None
+            self._last_pass_monotonic = None
 
         # If the same incomplete segment is repeated too many times,
         # append it to the transcript and update the offset.

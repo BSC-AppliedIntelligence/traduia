@@ -144,7 +144,7 @@ services:
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?LIVEKIT_API_KEY required}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET required}
   whisperlive:
-    image: ${WHISPERLIVE_IMAGE:-ghcr.io/bsc-appliedintelligence/traduia/whisperlive:2026.11.29@sha256:0df9755b117a70dbfe8e82997fee6fa3f933d10882be184f5d4662135473cde4}
+    image: ${WHISPERLIVE_IMAGE:-ghcr.io/bsc-appliedintelligence/traduia/whisperlive:2026.12.03@sha256:e6d035eed08f1c69a9a98aac329e3ca5ee38b20b47fb4ae1ea55dc9040ca1d9f}
     networks:
     - backend
     deploy:
@@ -171,7 +171,7 @@ services:
         max-file: '3'
     environment:
       WHISPER_MODEL_SELECTION_STATE: /workspace/.cache/whisper-live/model-selection.json
-      WHISPER_PREFIX_MODELS: small,systran-large,bsc-large
+      WHISPER_PREFIX_MODELS: small,systran-large,bsc-large,turbo
       HF_HOME: /workspace/.cache/huggingface
       HUGGINGFACE_HUB_CACHE: /workspace/.cache/huggingface/hub
       TRANSFORMERS_CACHE: /workspace/.cache/huggingface/transformers
@@ -190,13 +190,16 @@ services:
     - --cache_path
     - /workspace/.cache/whisper-live
     - --max_clients
-    - '4'
+    - '8'
     - --max_connection_time
     - '3600'
     - --batch_max_size
     - '8'
     - --batch_window_ms
     - '50'
+    - --batch_prefix
+    - --min_new_audio_s
+    - '0.5'
     volumes:
     - type: bind
       source: ${TRADUIA_DATA_DIR:-/data/traduia}/cache/whisperlive

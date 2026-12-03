@@ -89,6 +89,23 @@ if __name__ == "__main__":
         help='Maximum time in ms to wait for batch to fill (default: 50).'
     )
     parser.add_argument(
+        '--batch_beam_size',
+        type=int,
+        default=5,
+        help='Beam width for batched decoding (default: 5; set 1 for faster greedy decoding).'
+    )
+    parser.add_argument(
+        '--batch_prefix',
+        action='store_true',
+        help='Enable experimental cross-stream GPU batching for fast_text_prefix streams (implies --batch_inference).'
+    )
+    parser.add_argument(
+        '--min_new_audio_s',
+        type=float,
+        default=0.0,
+        help='Minimum seconds of new audio required between inference passes per stream (0 = disabled, default: 0.0).'
+    )
+    parser.add_argument(
         '--raw_pcm_input',
         action='store_true',
         help='Expect raw PCM int16 audio from clients instead of float32. '
@@ -149,6 +166,9 @@ if __name__ == "__main__":
         batch_enabled=args.batch_inference,
         batch_max_size=args.batch_max_size,
         batch_window_ms=args.batch_window_ms,
+        batch_beam_size=args.batch_beam_size,
+        batch_prefix=args.batch_prefix,
+        min_new_audio_s=args.min_new_audio_s,
         raw_pcm_input=args.raw_pcm_input,
         model_selection_state=args.model_selection_state,
         metrics_port=args.metrics_port,

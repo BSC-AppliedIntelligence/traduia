@@ -16,6 +16,8 @@ MODELS = (
     {"id": "Systran/faster-whisper-small", "label": "Systran Small (lower GPU memory usage)"},
     {"id": "BSC-LT/faster-whisper-large-v3-ca-punctuated-3370h",
      "label": "BSC Large-v3 Catalan — punctuated, 3370h (Catalan-specialized; for comparison)"},
+    {"id": "mobiuslabsgmbh/faster-whisper-large-v3-turbo",
+     "label": "Whisper Large-v3 Turbo (faster, higher concurrency)"},
 )
 MODEL_IDS = frozenset(m["id"] for m in MODELS)
 
@@ -70,7 +72,8 @@ class SharedModelSelection:
         return {"enabled": True, "service_id": self.service_id, "default_model": self.default_model,
                 "models": [dict(m) for m in MODELS], "selected_model": self.selected,
                 "loaded_model": self.loaded_id, "selection_revision": self.revision,
-                "active_sessions": self.active, "loading": self.loading,
+                "active_sessions": self.active, "max_sessions": self.max_sessions,
+                "loading": self.loading,
                 "pending": self.selected != self.loaded_id, "last_error": self.last_error}
 
     def status(self):

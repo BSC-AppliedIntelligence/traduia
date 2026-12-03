@@ -91,6 +91,7 @@ class BatchRequest:
     use_vad: bool = True
     vad_parameters: Optional[Dict] = None
     word_timestamps: bool = False
+    without_timestamps: bool = False
     hotwords: Optional[str] = None
     client_uid: Optional[str] = None
     # Signaling
@@ -180,7 +181,7 @@ class BatchInferenceWorker:
         max_batch_size: int = 16,
         batch_window_ms: int = 50,
         max_queue_wait_s: float = 2.0,
-        beam_size: int = 1,
+        beam_size: int = 5,
         temperature_fallback: bool = False,
     ):
         self.transcriber = transcriber
@@ -191,8 +192,14 @@ class BatchInferenceWorker:
         self.max_queue_wait_s = max_queue_wait_s
         self.queue_wait_s = 0.0
         self._queue: queue.Queue = queue.Queue()
+        self._gpu_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    def run_exclusive(self, fn):
+        """Run a GPU operation (e.g. forced alignment) serialized with batch GPU calls."""
+        with self._gpu_lock:
+            return fn()
 
     def start(self):
         """Start the background batch worker thread."""
@@ -315,20 +322,22 @@ class BatchInferenceWorker:
         window, ensuring identical behavior to the non-batched code path.
         """
         try:
-            result, info = self.transcriber.transcribe(
-                req.audio,
-                language=req.language,
-                task=req.task,
-                initial_prompt=req.initial_prompt,
-                vad_filter=req.use_vad,
-                vad_parameters=req.vad_parameters if req.use_vad else None,
-                hotwords=req.hotwords,
-                word_timestamps=req.word_timestamps,
-                beam_size=self.beam_size,
-            )
-            # Materialize the generator into a list
-            req.result = list(result) if result is not None else []
-            req.info = info
+            with self._gpu_lock:
+                result, info = self.transcriber.transcribe(
+                    req.audio,
+                    language=req.language,
+                    task=req.task,
+                    initial_prompt=req.initial_prompt,
+                    vad_filter=req.use_vad,
+                    vad_parameters=req.vad_parameters if req.use_vad else None,
+                    hotwords=req.hotwords,
+                    word_timestamps=req.word_timestamps,
+                    without_timestamps=req.without_timestamps,
+                    beam_size=self.beam_size,
+                )
+                # Materialize the generator into a list while holding GPU lock
+                req.result = list(result) if result is not None else []
+                req.info = info
         except Exception as e:
             req.error = e
         finally:
@@ -372,125 +381,126 @@ class BatchInferenceWorker:
             return
 
         try:
-            # Step 2: Batch GPU encode
-            feature_batch = np.stack([p[1] for p in preprocessed])  # [B, n_mels, 3000]
-            encoder_output = self.transcriber.encode(feature_batch)
+            with self._gpu_lock:
+                # Step 2: Batch GPU encode
+                feature_batch = np.stack([p[1] for p in preprocessed])  # [B, n_mels, 3000]
+                encoder_output = self.transcriber.encode(feature_batch)
 
-            # Step 3: Build per-item prompts (handles different languages/tasks)
-            tokenizers_list = []
-            prompts = []
-            resolved_languages = []
+                # Step 3: Build per-item prompts (handles different languages/tasks)
+                tokenizers_list = []
+                prompts = []
+                resolved_languages = []
 
-            for i, (req, *_) in enumerate(preprocessed):
-                lang = req.language
-                # If language unknown, detect from encoder output
-                if lang is None:
-                    try:
-                        lang_results = self.transcriber.model.detect_language(encoder_output)
-                        if lang_results and len(lang_results) > i:
-                            detected = lang_results[i]
-                            if detected:
-                                lang = detected[0][0].strip("<|>")
-                    except Exception:
-                        lang = "en"  # fallback
+                for i, (req, *_) in enumerate(preprocessed):
+                    lang = req.language
+                    # If language unknown, detect from encoder output
+                    if lang is None:
+                        try:
+                            lang_results = self.transcriber.model.detect_language(encoder_output)
+                            if lang_results and len(lang_results) > i:
+                                detected = lang_results[i]
+                                if detected:
+                                    lang = detected[0][0].strip("<|>")
+                        except Exception:
+                            lang = "en"  # fallback
 
-                resolved_languages.append(lang or "en")
+                    resolved_languages.append(lang or "en")
 
-                tokenizer = Tokenizer(
-                    self.transcriber.hf_tokenizer,
-                    self.transcriber.model.is_multilingual,
-                    task=req.task,
-                    language=lang or "en",
-                )
-
-                previous_tokens = []
-                if req.initial_prompt:
-                    previous_tokens = tokenizer.encode(" " + req.initial_prompt.strip())
-
-                prompt = self.transcriber.get_prompt(
-                    tokenizer,
-                    previous_tokens=previous_tokens,
-                    without_timestamps=False,
-                    hotwords=req.hotwords,
-                )
-                tokenizers_list.append(tokenizer)
-                prompts.append(prompt)
-
-            # Step 4: Batch GPU generate with per-item temperature fallback.
-            # Mirrors faster_whisper.transcribe()'s fallback loop. Items that
-            # pass quality thresholds at lower temperature keep their result;
-            # only failed items are re-decoded at the next temperature.
-            suppress_tokens = get_suppressed_tokens(tokenizers_list[0], [-1])
-
-            temperatures = FALLBACK_TEMPERATURES if self.temperature_fallback else [0.0]
-            comp_thresh = 2.4
-            logprob_thresh = -1.0
-            no_speech_thresh = 0.6
-
-            n = len(preprocessed)
-            final_results = [None] * n  # tuples of (gen_result, avg_logprob, used_temp, is_silence)
-            pending_indices = list(range(n))
-
-            for temp in temperatures:
-                if not pending_indices:
-                    break
-
-                if len(pending_indices) == n:
-                    sub_encoder = encoder_output
-                else:
-                    # Re-encode features for just the pending items to get
-                    # an encoder_output of the right batch dimension.
-                    sub_feature_batch = np.stack(
-                        [preprocessed[i][1] for i in pending_indices]
-                    )
-                    sub_encoder = self.transcriber.encode(sub_feature_batch)
-                sub_prompts = [prompts[i] for i in pending_indices]
-
-                gen_kwargs = dict(
-                    beam_size=self.beam_size if temp == 0.0 else 1,
-                    patience=1,
-                    length_penalty=1,
-                    max_length=self.transcriber.max_length,
-                    suppress_blank=True,
-                    suppress_tokens=suppress_tokens,
-                    return_scores=True,
-                    return_no_speech_prob=True,
-                    sampling_temperature=temp,
-                    repetition_penalty=1,
-                    no_repeat_ngram_size=0,
-                )
-                batch_results = self.transcriber.model.generate(
-                    sub_encoder, sub_prompts, **gen_kwargs
-                )
-
-                next_pending = []
-                for j, idx in enumerate(pending_indices):
-                    gen_result = batch_results[j]
-                    tokens = gen_result.sequences_ids[0]
-                    seq_len = len(tokens)
-                    cum_logprob = gen_result.scores[0] * seq_len
-                    avg_logprob = cum_logprob / (seq_len + 1) if seq_len > 0 else 0.0
-                    raw_text = tokenizers_list[idx].decode(tokens).strip()
-                    comp_ratio = get_compression_ratio(raw_text) if raw_text else 0.0
-
-                    bad = (
-                        comp_ratio > comp_thresh
-                        or avg_logprob < logprob_thresh
-                    )
-                    # High no_speech + low logprob -> treat as silence, accept empty.
-                    is_silence = (
-                        gen_result.no_speech_prob > no_speech_thresh
-                        and avg_logprob < logprob_thresh
+                    tokenizer = Tokenizer(
+                        self.transcriber.hf_tokenizer,
+                        self.transcriber.model.is_multilingual,
+                        task=req.task,
+                        language=lang or "en",
                     )
 
-                    if not bad or is_silence or temp == temperatures[-1]:
-                        final_results[idx] = (gen_result, avg_logprob, temp, is_silence)
+                    previous_tokens = []
+                    if req.initial_prompt:
+                        previous_tokens = tokenizer.encode(" " + req.initial_prompt.strip())
+
+                    prompt = self.transcriber.get_prompt(
+                        tokenizer,
+                        previous_tokens=previous_tokens,
+                        without_timestamps=req.without_timestamps,
+                        hotwords=req.hotwords,
+                    )
+                    tokenizers_list.append(tokenizer)
+                    prompts.append(prompt)
+
+                # Step 4: Batch GPU generate with per-item temperature fallback.
+                # Mirrors faster_whisper.transcribe()'s fallback loop. Items that
+                # pass quality thresholds at lower temperature keep their result;
+                # only failed items are re-decoded at the next temperature.
+                suppress_tokens = get_suppressed_tokens(tokenizers_list[0], [-1])
+
+                temperatures = FALLBACK_TEMPERATURES if self.temperature_fallback else [0.0]
+                comp_thresh = 2.4
+                logprob_thresh = -1.0
+                no_speech_thresh = 0.6
+
+                n = len(preprocessed)
+                final_results = [None] * n  # tuples of (gen_result, avg_logprob, used_temp, is_silence)
+                pending_indices = list(range(n))
+
+                for temp in temperatures:
+                    if not pending_indices:
+                        break
+
+                    if len(pending_indices) == n:
+                        sub_encoder = encoder_output
                     else:
-                        next_pending.append(idx)
+                        # Re-encode features for just the pending items to get
+                        # an encoder_output of the right batch dimension.
+                        sub_feature_batch = np.stack(
+                            [preprocessed[i][1] for i in pending_indices]
+                        )
+                        sub_encoder = self.transcriber.encode(sub_feature_batch)
+                    sub_prompts = [prompts[i] for i in pending_indices]
 
-                if next_pending:
-                    wl_metrics.track_batch_fallback(len(next_pending))
-                pending_indices = next_pending
+                    gen_kwargs = dict(
+                        beam_size=self.beam_size if temp == 0.0 else 1,
+                        patience=1,
+                        length_penalty=1,
+                        max_length=self.transcriber.max_length,
+                        suppress_blank=True,
+                        suppress_tokens=suppress_tokens,
+                        return_scores=True,
+                        return_no_speech_prob=True,
+                        sampling_temperature=temp,
+                        repetition_penalty=1,
+                        no_repeat_ngram_size=0,
+                    )
+                    batch_results = self.transcriber.model.generate(
+                        sub_encoder, sub_prompts, **gen_kwargs
+                    )
+
+                    next_pending = []
+                    for j, idx in enumerate(pending_indices):
+                        gen_result = batch_results[j]
+                        tokens = gen_result.sequences_ids[0]
+                        seq_len = len(tokens)
+                        cum_logprob = gen_result.scores[0] * seq_len
+                        avg_logprob = cum_logprob / (seq_len + 1) if seq_len > 0 else 0.0
+                        raw_text = tokenizers_list[idx].decode(tokens).strip()
+                        comp_ratio = get_compression_ratio(raw_text) if raw_text else 0.0
+
+                        bad = (
+                            comp_ratio > comp_thresh
+                            or avg_logprob < logprob_thresh
+                        )
+                        # High no_speech + low logprob -> treat as silence, accept empty.
+                        is_silence = (
+                            gen_result.no_speech_prob > no_speech_thresh
+                            and avg_logprob < logprob_thresh
+                        )
+
+                        if not bad or is_silence or temp == temperatures[-1]:
+                            final_results[idx] = (gen_result, avg_logprob, temp, is_silence)
+                        else:
+                            next_pending.append(idx)
+
+                    if next_pending:
+                        wl_metrics.track_batch_fallback(len(next_pending))
+                    pending_indices = next_pending
 
             # Step 5: Per-item segment parsing and result dispatch
             for i, (req, features, duration, full_duration, speech_chunks) in enumerate(preprocessed):
@@ -499,35 +509,52 @@ class BatchInferenceWorker:
                     gen_result, avg_logprob, used_temp, is_silence = final_results[i]
 
                     tokens = [] if is_silence else gen_result.sequences_ids[0]
-                    segment_size = int(ceil(duration) * self.transcriber.frames_per_second)
-
-                    subsegments, _, _ = self.transcriber._split_segments_by_timestamps(
-                        tokenizer=tokenizer,
-                        tokens=tokens,
-                        time_offset=0,
-                        segment_size=segment_size,
-                        segment_duration=duration,
-                        seek=0,
-                    )
-
                     segments = []
-                    for seg_idx, subseg in enumerate(subsegments):
-                        text = tokenizer.decode(subseg["tokens"]).strip()
-                        if not text:
-                            continue
-                        segments.append(Segment(
-                            id=seg_idx,
-                            seek=subseg.get("seek", 0),
-                            start=subseg["start"],
-                            end=subseg["end"],
-                            text=text,
-                            tokens=subseg["tokens"],
-                            avg_logprob=avg_logprob,
-                            compression_ratio=get_compression_ratio(text),
-                            no_speech_prob=gen_result.no_speech_prob,
-                            words=None,
-                            temperature=used_temp,
-                        ))
+                    if req.without_timestamps:
+                        text = tokenizer.decode(tokens).strip() if tokens else ""
+                        if text:
+                            segments.append(Segment(
+                                id=0,
+                                seek=0,
+                                start=0.0,
+                                end=duration,
+                                text=text,
+                                tokens=tokens,
+                                avg_logprob=avg_logprob,
+                                compression_ratio=get_compression_ratio(text),
+                                no_speech_prob=gen_result.no_speech_prob,
+                                words=None,
+                                temperature=used_temp,
+                            ))
+                    else:
+                        segment_size = int(ceil(duration) * self.transcriber.frames_per_second)
+
+                        subsegments, _, _ = self.transcriber._split_segments_by_timestamps(
+                            tokenizer=tokenizer,
+                            tokens=tokens,
+                            time_offset=0,
+                            segment_size=segment_size,
+                            segment_duration=duration,
+                            seek=0,
+                        )
+
+                        for seg_idx, subseg in enumerate(subsegments):
+                            text = tokenizer.decode(subseg["tokens"]).strip()
+                            if not text:
+                                continue
+                            segments.append(Segment(
+                                id=seg_idx,
+                                seek=subseg.get("seek", 0),
+                                start=subseg["start"],
+                                end=subseg["end"],
+                                text=text,
+                                tokens=subseg["tokens"],
+                                avg_logprob=avg_logprob,
+                                compression_ratio=get_compression_ratio(text),
+                                no_speech_prob=gen_result.no_speech_prob,
+                                words=None,
+                                temperature=used_temp,
+                            ))
 
                     if speech_chunks:
                         segments = list(restore_speech_timestamps(segments, speech_chunks, sampling_rate))

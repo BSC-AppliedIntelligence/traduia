@@ -42,6 +42,7 @@ def configured_fast_prefix(model):
             "small": {"small", "Systran/faster-whisper-small"},
             "systran-large": {"large-v3", "Systran/faster-whisper-large-v3"},
             "bsc-large": {BSC_MODEL},
+            "turbo": {"large-v3-turbo", "turbo", "mobiuslabsgmbh/faster-whisper-large-v3-turbo"},
         }
         if setting == "none":
             return False
@@ -49,7 +50,7 @@ def configured_fast_prefix(model):
         if not selected or selected - allowed.keys():
             from whisper_live.model_selection import ModelSelectionError
             raise ModelSelectionError("unsupported_prefix_model",
-                                      "Prefix models must be small, systran-large, bsc-large or none.")
+                                      "Prefix models must be small, systran-large, bsc-large, turbo or none.")
         return any(model in allowed[key] for key in selected)
     return ((os.environ.get("WHISPER_BSC_STABLE_PREFIX") == "fast_text_prefix"
              and model == BSC_MODEL) or experimental_fast_prefix(model))
@@ -76,6 +77,7 @@ class ServeClientFasterWhisper(ServeClientBase):
     model_selection = None
     hotwords = None
     word_timestamps = False
+    batch_prefix = False
 
     def __init__(
         self,
@@ -103,6 +105,8 @@ class ServeClientFasterWhisper(ServeClientBase):
         hotwords=None,
         diarization=None,
         word_timestamps=False,
+        batch_prefix=False,
+        min_new_audio_s=0.0,
     ):
         """
         Initialize a ServeClient instance.
@@ -138,7 +142,9 @@ class ServeClientFasterWhisper(ServeClientBase):
             latency_logging=latency_logging,
             diarization=diarization,
             word_timestamps=word_timestamps,
+            min_new_audio_s=min_new_audio_s,
         )
+        self.batch_prefix = bool(batch_prefix)
         self.cache_path = cache_path
         self.model_sizes = [
             "tiny", "tiny.en", "base", "base.en", "small", "small.en",
@@ -156,7 +162,7 @@ class ServeClientFasterWhisper(ServeClientBase):
         self.vad_parameters = vad_parameters or {"threshold": 0.5}
         fast_mode = configured_fast_prefix(self.model_size_or_path)
         if fast_mode and (PROTOCOL not in (caption_protocols or [])
-                          or ServeClientFasterWhisper.BATCH_WORKER is not None
+                          or (ServeClientFasterWhisper.BATCH_WORKER is not None and not self.batch_prefix)
                           or task != "transcribe" or language is None
                           or max_uncommitted_audio_s <= 0 or clip_audio
                           or translation_queue is not None):
@@ -183,7 +189,13 @@ class ServeClientFasterWhisper(ServeClientBase):
 
                 def unload_previous(transcriber):
                     # All client inference threads have drained before their
-                    # leases are released. Do not keep an old GPU model alive.
+                    # leases are released. Stop any batch worker bound to the
+                    # old model before unloading it from GPU memory.
+                    with ServeClientFasterWhisper.BATCH_WORKER_LOCK:
+                        worker = ServeClientFasterWhisper.BATCH_WORKER
+                        if worker is not None and worker.transcriber is transcriber:
+                            ServeClientFasterWhisper.BATCH_WORKER = None
+                            worker.stop()
                     transcriber.model.unload_model()
 
                 self.websocket.send(json.dumps({"uid": self.client_uid, "status": "LOADING",
@@ -347,17 +359,20 @@ class ServeClientFasterWhisper(ServeClientBase):
         """
         # Batch inference path: submit to central queue and wait
         if ServeClientFasterWhisper.BATCH_WORKER is not None:
-            if isinstance(self.stable_prefix, FastTextPrefix):
+            fast = isinstance(self.stable_prefix, FastTextPrefix)
+            if fast and not self.batch_prefix:
                 self.exit = True
                 self.websocket.send(json.dumps({'uid': self.client_uid, 'status': 'ERROR',
                     'error_code': 'unsupported_prefix_client',
                     'message': 'Fast-prefix research does not support batch inference.'}))
                 self.websocket.close()
                 raise PrefixContextLost('batch worker attached to prefix-protocol stream')
-            if self.stable_prefix is not None:
+            if self.stable_prefix is not None and not fast:
                 # The worker can be attached after the first client is created.
                 logging.warning("Stable-prefix research disabled for batched inference")
                 self.stable_prefix = None
+            if fast:
+                self._fast_samples = input_sample.copy()
             from whisper_live.batch_inference import BatchRequest, prepare_features
             request = BatchRequest(
                 audio=input_sample,
@@ -367,6 +382,7 @@ class ServeClientFasterWhisper(ServeClientBase):
                 use_vad=self.use_vad,
                 vad_parameters=self.vad_parameters if self.use_vad else None,
                 word_timestamps=self.word_timestamps,
+                without_timestamps=(fast and self.model_size_or_path == BSC_MODEL),
                 hotwords=self.hotwords,
                 client_uid=self.client_uid,
             )
@@ -382,6 +398,11 @@ class ServeClientFasterWhisper(ServeClientBase):
                 raise request.error
             if self.language is None and request.info is not None:
                 self.set_language(request.info)
+            if (fast and not request.result and request.info is not None
+                    and getattr(request.info, "duration_after_vad", None) == 0.0):
+                if self.stable_prefix.confirmed or self.stable_prefix.draft:
+                    return []
+                return None
             return request.result
 
         # Preserve shared-model inference serialization in managed mode too.
@@ -451,6 +472,9 @@ class ServeClientFasterWhisper(ServeClientBase):
 
     def _fast_align(self, samples, offset, text):
         """Measured separately by the harness; never use native BSC times."""
+        worker = ServeClientFasterWhisper.BATCH_WORKER
+        if worker is not None:
+            return worker.run_exclusive(lambda: align_text(self.transcriber, samples, text, self.language, offset))
         lock = (self.model_selection.inference_lock if self.model_selection is not None
                 else ServeClientFasterWhisper.SINGLE_MODEL_LOCK)
         with lock:

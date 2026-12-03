@@ -22,10 +22,10 @@ class ModelSelectionTests(unittest.TestCase):
     def acquire(self):
         return self.manager.acquire(self.loader, self.releaser)
 
-    def test_default_and_three_canonical_choices(self):
+    def test_default_and_canonical_choices(self):
         state = self.manager.status()
         self.assertEqual(state["selected_model"], DEFAULT_MODEL)
-        self.assertEqual(len(state["models"]), 3)
+        self.assertEqual(len(state["models"]), len(MODELS))
         self.assertIsNone(state["loaded_model"])
         self.assertFalse(self.path.exists())
 

@@ -257,6 +257,8 @@ class TranscriptionServer:
         self.use_vad = True
         self.single_model = False
         self.batch_config = None
+        self.batch_prefix = False
+        self.min_new_audio_s = 0.0
         self.admission_limiter = None
         self.raw_pcm_input = False
         self.model_selection = None
@@ -406,7 +408,7 @@ class TranscriptionServer:
                 from whisper_live.backend.faster_whisper_backend import configured_fast_prefix
                 selected_model = (self.model_selection.status()['selected_model']
                                   if self.model_selection is not None else options['model'])
-                if configured_fast_prefix(selected_model) and self.batch_config is not None:
+                if configured_fast_prefix(selected_model) and self.batch_config is not None and not self.batch_prefix:
                     from whisper_live.model_selection import ModelSelectionError
                     raise ModelSelectionError('unsupported_prefix_client', 'Stable-prefix confirmation does not support batch inference.')
                 client = ServeClientFasterWhisper(
@@ -433,18 +435,24 @@ class TranscriptionServer:
                     hotwords=options.get("hotwords"),
                     diarization=diarizer,
                     word_timestamps=options.get("word_timestamps", False),
+                    batch_prefix=self.batch_prefix,
+                    min_new_audio_s=self.min_new_audio_s,
                 )
 
                 logging.info("Running faster_whisper backend.")
 
                 # Start batch inference worker on first client (after model is loaded)
-                if (self.batch_config is not None
-                        and ServeClientFasterWhisper.SINGLE_MODEL is not None):
+                shared_model = (client.transcriber if self.model_selection is not None
+                                else ServeClientFasterWhisper.SINGLE_MODEL)
+                if self.batch_config is not None and shared_model is not None:
                     with ServeClientFasterWhisper.BATCH_WORKER_LOCK:
-                        if ServeClientFasterWhisper.BATCH_WORKER is None:
+                        existing = ServeClientFasterWhisper.BATCH_WORKER
+                        if existing is None or existing.transcriber is not shared_model:
+                            if existing is not None:
+                                existing.stop()
                             from whisper_live.batch_inference import BatchInferenceWorker
                             worker = BatchInferenceWorker(
-                                transcriber=ServeClientFasterWhisper.SINGLE_MODEL,
+                                transcriber=shared_model,
                                 **self.batch_config,
                             )
                             worker.start()
@@ -1163,8 +1171,10 @@ class TranscriptionServer:
             batch_window_ms=50,
             batch_max_queue_wait_s=0.5,
             batch_max_admissions_per_s=5.0,
-            batch_beam_size=1,
+            batch_beam_size=5,
             batch_temperature_fallback=False,
+            batch_prefix=False,
+            min_new_audio_s=0.0,
             raw_pcm_input=False,
             model_selection_state=None,
             metrics_port: int = 0,
@@ -1196,9 +1206,9 @@ class TranscriptionServer:
             batch_max_admissions_per_s (float): Most new clients admitted per
                 second in batch mode, the rest get a WAIT. Bounds the burst
                 that gets in before the queue wait reflects it. Defaults to 5.
-            batch_beam_size (int): Beam width for batched decoding. The
-                default 1 is greedy, 5 matches ``transcriber.transcribe`` at
-                about 2.5x the decode time.
+            batch_beam_size (int): Beam width for batched decoding. Defaults to 5
+                (matching ``transcriber.transcribe``); set to 1 for greedy decoding
+                and extra speed at a small quality trade-off.
             batch_temperature_fallback (bool): Re-decode batched items that
                 fail the quality check at higher temperatures. Each fallback
                 pass costs about as much as the first. Defaults to False.
@@ -1244,18 +1254,36 @@ class TranscriptionServer:
             raise ValueError(f"batch_max_queue_wait_s must be > 0, got {batch_max_queue_wait_s}")
         if batch_enabled and batch_max_admissions_per_s <= 0:
             raise ValueError(f"batch_max_admissions_per_s must be > 0, got {batch_max_admissions_per_s}")
+        env_batch_beam = os.environ.get("WHISPER_BATCH_BEAM_SIZE", "").strip()
+        if env_batch_beam and batch_beam_size == 5:
+            batch_beam_size = int(env_batch_beam)
         if batch_enabled and batch_beam_size < 1:
             raise ValueError(f"batch_beam_size must be >= 1, got {batch_beam_size}")
 
+        self.batch_prefix = bool(batch_prefix) or os.environ.get("WHISPER_BATCH_PREFIX", "").strip().lower() in {"1", "true", "yes"}
+        if self.batch_prefix:
+            batch_enabled = True
+        env_min_new = os.environ.get("WHISPER_MIN_NEW_AUDIO_S", "").strip()
+        if min_new_audio_s == 0.0 and env_min_new:
+            min_new_audio_s = float(env_min_new)
+        if min_new_audio_s < 0:
+            raise ValueError(f"min_new_audio_s must be >= 0, got {min_new_audio_s}")
+        self.min_new_audio_s = float(min_new_audio_s)
+
+        env_max_sessions = os.environ.get("WHISPER_MAX_SESSIONS", "").strip()
+        max_sessions = int(env_max_sessions) if env_max_sessions else max_clients
+        if max_sessions < 1:
+            raise ValueError(f"max_sessions must be >= 1, got {max_sessions}")
+
         self.segment_post_processor = segment_post_processor
         self.transcript_finalizer = transcript_finalizer
-        self.client_manager = ClientManager(max_clients, max_connection_time)
+        self.client_manager = ClientManager(max(max_clients, max_sessions), max_connection_time)
         if model_selection_state:
-            if backend != "faster_whisper" or batch_enabled or enable_rest:
-                raise ValueError("Shared model selection requires unbatched faster_whisper without the REST inference API")
+            if backend != "faster_whisper" or (batch_enabled and not self.batch_prefix) or enable_rest:
+                raise ValueError("Shared model selection requires unbatched faster_whisper (or --batch_prefix) without the REST inference API")
             from whisper_live.model_selection import SharedModelSelection, DEFAULT_MODEL
             self.model_selection = SharedModelSelection(
-                model_selection_state, faster_whisper_custom_model_path or DEFAULT_MODEL, max_clients)
+                model_selection_state, faster_whisper_custom_model_path or DEFAULT_MODEL, max_sessions)
         if faster_whisper_custom_model_path is not None and not os.path.exists(faster_whisper_custom_model_path):
             if "/" not in faster_whisper_custom_model_path:
                 raise ValueError(f"Custom faster_whisper model '{faster_whisper_custom_model_path}' is not a valid path or HuggingFace model.")
