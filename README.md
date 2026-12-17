@@ -16,6 +16,14 @@ speaker ─WebRTC─> LiveKit ─> Backstage ─> WhisperLive (speech recognitio
 | [`modelskit/`](modelskit) | Translation service (CTranslate2, Projecte AINA models) | `modelskit` |
 | [`deploy/`](deploy) | Docker Swarm stack, scripts, release manifests, documentation | – |
 
+## Demo
+
+Here is a demo of traduIA processing an audio file from the [ParlamentParla speech corpus](https://zenodo.org/records/5541827) of Catalan parliamentary sessions. It displays two side-by-side tabs showing the transcribed Catalan text in the top box, alongside the translated text in Spanish (left) and English (right). Input file corresponds to 2388af566c43de569979_116.44_144.79.wav from the clean_dev set.
+
+[demo_traduIA_pulse-2026-12-17_12.31.37.webm](https://github.com/user-attachments/assets/157b1cb0-ad9e-48dc-93e0-51e9e58495df)
+
+Note: Click the unmute icon in the bottom-right corner of the video player to hear the input audio.
+
 ## Run it
 
 Follow the **[quick start](deploy/docs/quickstart.md)**: one GPU server, a domain, Traefik in Docker Swarm. The reference
